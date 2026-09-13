@@ -21,6 +21,7 @@ import {
   ClientTimeMessage,
   ConnectionReason,
   ControllerStatePayload,
+  DeviceInfo,
   GoodbyeReason,
   MediaCommand,
   PlaybackStateType,
@@ -55,6 +56,7 @@ import {
   VisualizerSpectrumConfig,
 } from '../types.js';
 import { serverNowUs } from './clock.js';
+import { unnameableMediaCommands } from './peer-compat.js';
 import {
   beginServerHandshake,
   HandshakeAbortedError,
@@ -230,6 +232,10 @@ export class SendspinSession {
   private clientName: string | null = null;
   private roles: RoleName[] = [];
   private playerSupport: any = null;
+  /** `device_info` from the hello, kept for peer-compatibility decisions. */
+  private deviceInfo: DeviceInfo | null = null;
+  /** Media commands this peer's library is too old to name; see peer-compat. */
+  private blindMediaCommands: ReadonlySet<MediaCommand> = new Set<MediaCommand>();
   private sourceSupport: ClientHelloSourceSupport | null = null;
   private artworkChannels: Array<{
     source: 'album' | 'artist' | 'none';
@@ -431,6 +437,11 @@ export class SendspinSession {
   /** The format the source announced with `client_stream/start`, or null when no stream is up. */
   getSourceStreamFormat(): SendspinSourceStreamFormat | null {
     return this.sourceStreamFormat ? { ...this.sourceStreamFormat } : null;
+  }
+
+  /** `device_info` as reported in the hello, or null when the client sent none. */
+  getDeviceInfo(): DeviceInfo | null {
+    return this.deviceInfo ? { ...this.deviceInfo } : null;
   }
 
   /** What the client said in its hello about trust and unpaired access. */
@@ -781,6 +792,10 @@ export class SendspinSession {
     }
     this.playerSupport = playerSupport || {};
     this.sourceSupport = this.normalizeSourceSupport(sourceSupport);
+    this.deviceInfo = payload?.device_info && typeof payload.device_info === 'object'
+      ? (payload.device_info as DeviceInfo)
+      : null;
+    this.blindMediaCommands = unnameableMediaCommands(this.deviceInfo);
     this.trustLevel = payload?.trust_level === TrustLevel.USER ? TrustLevel.USER : TrustLevel.NONE;
     this.unpairedAccess = (payload?.unpaired_access as UnpairedAccess | undefined)?.enabled === true;
     this.expectVolume = (this.playerSupport?.supported_commands ?? []).includes(PlayerCommand.VOLUME);
@@ -1261,9 +1276,37 @@ export class SendspinSession {
     if (!this.roles.includes(Roles.CONTROLLER)) return;
     const message: ServerStateMessage = {
       type: 'server/state',
-      payload: { controller },
+      payload: { controller: this.withoutBlindCommands(controller) },
     };
     this.sendJson(message);
+  }
+
+  /**
+   * Drop commands this peer's library cannot name.
+   *
+   * `supported_commands` is a typed enum list on the far side, so one unknown
+   * value does not degrade a feature — it invalidates the whole `server/state`
+   * and the client goes silent while the server's own log looks healthy. Whoever
+   * builds the payload advertises what the *server* can do; deciding what this
+   * particular peer can be told belongs here, at the socket that knows it.
+   *
+   * `seek_max_ms` goes with `seek`: the spec sets it only when seek is offered.
+   */
+  private withoutBlindCommands(controller: ControllerStatePayload): ControllerStatePayload {
+    if (!this.blindMediaCommands.size) return controller;
+    const commands = (controller.supported_commands ?? []).filter(
+      (command) => !this.blindMediaCommands.has(command),
+    );
+    if (commands.length === (controller.supported_commands ?? []).length) return controller;
+    this.flagNoncompliance(
+      `client library is behind the command set (${this.deviceInfo?.software_version ?? 'unknown'}); ` +
+        `withheld ${[...this.blindMediaCommands].join(', ')} from supported_commands`,
+    );
+    const filtered: ControllerStatePayload = { ...controller, supported_commands: commands };
+    if (!commands.includes(MediaCommand.SEEK)) {
+      delete filtered.seek_max_ms;
+    }
+    return filtered;
   }
 
   /**

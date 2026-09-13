@@ -323,6 +323,11 @@ export class SendspinCore {
   }
 
   // visualizer@v1 (per-type frames).
+  /** `device_info` this client reported in its hello, or null. */
+  getDeviceInfo(clientId: string): ReturnType<SendspinSession['getDeviceInfo']> | null {
+    return this.getSession(clientId)?.getDeviceInfo() ?? null;
+  }
+
   getVisualizerSupport(clientId: string): ReturnType<SendspinSession['getVisualizerSupport']> | null {
     return this.getSession(clientId)?.getVisualizerSupport() ?? null;
   }
