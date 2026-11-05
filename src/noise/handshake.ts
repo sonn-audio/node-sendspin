@@ -315,6 +315,13 @@ export const defaultClientPskResolver: PskResolver = (pskId, category) =>
 export interface ClientHandshakeResult extends Omit<HandshakeResult, 'clientId'> {
   /** The server's static public key, base64url — its authenticated `server_id`. */
   serverId: string;
+  /**
+   * Whether message 1 named its PSK's `psk_category`. 1.0.0-rc1 requires it, so a
+   * server that leaves it out predates rc1 (node-sendspin 0.6 and earlier) and
+   * speaks the older wire: 9-byte audio headers, hello-declared player commands
+   * and artwork channels, `2`/`3` fragments.
+   */
+  pskCategoryNamed: boolean;
 }
 
 /**
@@ -432,6 +439,7 @@ export function beginClientHandshake(options: {
           psk: resolved,
           handshakeHash: session.handshakeHash,
           prologue,
+          pskCategoryNamed: named.psk_category !== undefined,
         },
       };
     },

@@ -402,6 +402,23 @@ export interface PairMethodDescriptor {
   locations?: string[];
 }
 
+/**
+ * `supported_pair_methods` as 1.0.0-rc1 has it (#179): an object keyed by method,
+ * each value a descriptor. Every rc1 client offers at least `pairing_psk`.
+ */
+export interface SupportedPairMethods {
+  pairing_psk?: PairMethodDescriptorObject;
+  static_pairing_code?: PairMethodDescriptorObject;
+  dynamic_pairing_code?: PairMethodDescriptorObject & { out_channels?: string[]; formats?: string[] };
+  [method: string]: PairMethodDescriptorObject | undefined;
+}
+
+/** A pair-method descriptor in the rc1 object form; `{}` says nothing beyond the offer. */
+export interface PairMethodDescriptorObject {
+  locations?: string[];
+  [key: string]: unknown;
+}
+
 export interface UnpairedAccess {
   enabled: boolean;
 }
@@ -414,8 +431,11 @@ export interface ClientHelloPayload {
   device_info?: DeviceInfo;
   /** The client's own trust judgement of this server. Defaults to `none` when absent. */
   trust_level?: TrustLevel;
-  /** Pairing methods the client offers. Omitted by a client that cannot pair. */
-  supported_pair_methods?: PairMethodDescriptor[];
+  /**
+   * Pairing methods the client offers: the rc1 object keyed by method, or the
+   * superseded list a pre-rc1 client sends.
+   */
+  supported_pair_methods?: SupportedPairMethods | PairMethodDescriptor[];
   /** Whether the client currently admits playback without pairing. */
   unpaired_access?: UnpairedAccess;
   ['player@v1_support']?: ClientHelloPlayerSupport;

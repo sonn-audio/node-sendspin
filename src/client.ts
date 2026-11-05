@@ -46,9 +46,20 @@ import {
   SourceStatePayload,
   STREAM_CLEAR_ROLE_FAMILIES,
 } from './types.js';
-import { BINARY_HEADER_SIZE, packBinaryHeaderRaw, unpackBinaryHeader } from './binary.js';
+import {
+  BINARY_HEADER_SIZE,
+  PLAYER_AUDIO_HEADER_SIZE,
+  packBinaryHeaderRaw,
+  unpackBinaryHeader,
+  unpackPlayerAudioHeader,
+} from './binary.js';
 import { SendspinTimeFilter } from './time-filter.js';
-import { beginClientHandshake, PskCategory, type PskResolver } from './noise/handshake.js';
+import {
+  beginClientHandshake,
+  PskCategory,
+  type ClientHandshakeResult,
+  type PskResolver,
+} from './noise/handshake.js';
 import type { Identity } from './noise/keys.js';
 import type { NoiseCipherSuite } from './noise/session.js';
 import { NoiseTransport } from './noise/wire.js';
@@ -59,7 +70,17 @@ export type ControllerStateCallback = (payload: ServerStatePayload) => void;
 export type StreamStartCallback = (message: StreamStartMessage) => void;
 export type StreamEndCallback = (roles: RoleName[] | undefined) => void;
 export type StreamClearCallback = (roles: RoleName[] | undefined) => void;
-export type AudioChunkCallback = (timestampUs: number, audioData: Buffer, format: AudioFormat) => void;
+/**
+ * One player audio chunk. `sendAheadUs` is how far ahead of `timestampUs` the
+ * server transmitted it (rc1's 13-byte header, #167); undefined from a pre-rc1
+ * server, whose 9-byte header does not carry it.
+ */
+export type AudioChunkCallback = (
+  timestampUs: number,
+  audioData: Buffer,
+  format: AudioFormat,
+  sendAheadUs?: number,
+) => void;
 export type DisconnectCallback = () => void;
 export type ServerCommandCallback = (payload: ServerCommandPayload) => void;
 export type SourceCommandCallback = (payload: SourceCommandPayload) => void;
@@ -158,6 +179,12 @@ export class SendspinClient {
   private readonly encryption?: SendspinClientEncryption;
   private authenticatedServerId?: string;
   private pskCategory?: PskCategory;
+  /**
+   * The server speaks the wire from before 1.0.0-rc1. Always so on an unencrypted
+   * (transition-mode) connection, which every server answers as a legacy peer;
+   * under encryption, decided by the handshake (see {@link serverPredatesRc1}).
+   */
+  private legacyWire = true;
   private timeFilter = new SendspinTimeFilter();
   private streamActive = false;
   private currentAudioFormat?: AudioFormat;
@@ -511,6 +538,9 @@ export class SendspinClient {
       this.transport = result.transport;
       this.authenticatedServerId = result.serverId;
       this.pskCategory = result.psk.category;
+      this.legacyWire = this.serverPredatesRc1(result);
+      // A pre-rc1 server reads only the `2`/`3` fragment framing; rc1 uses type 1 (#172).
+      this.transport.legacyFragmentFraming = this.legacyWire;
     } finally {
       ws.off('message', onFrame);
       // Anything that arrived while we were still swapping listeners is a transport
@@ -519,6 +549,28 @@ export class SendspinClient {
         this.handleWsMessage(Buffer.from(frame));
       }
     }
+  }
+
+  /**
+   * Whether the server predates 1.0.0-rc1.
+   *
+   * rc1 requires message 1 to name its PSK's `psk_category`, and every server
+   * that speaks the rc1 wire does (aiosendspin 10.x, node-sendspin after 0.6);
+   * one that leaves it out is node-sendspin 0.6 or earlier, which reads the
+   * hello's `supported_commands` and `artwork@v1_support`, sends 9-byte audio
+   * headers and single-message artwork, and fragments with IDs 2/3.
+   */
+  private serverPredatesRc1(result: ClientHandshakeResult): boolean {
+    return !result.pskCategoryNamed;
+  }
+
+  /**
+   * Whether this connection speaks the pre-rc1 wire: always when unencrypted,
+   * and under encryption when the server predates 1.0.0-rc1. Settled once the
+   * handshake completes.
+   */
+  isLegacyWire(): boolean {
+    return this.legacyWire;
   }
 
   /** Whether this connection carries its application messages under Noise. */
@@ -553,8 +605,44 @@ export class SendspinClient {
   }
 
   private async sendClientHello(): Promise<void> {
+    const message: ClientHelloMessage = { type: 'client/hello', payload: this.buildClientHello() };
+    await this.sendMessage(message);
+  }
+
+  /**
+   * The `client/hello` for this connection.
+   *
+   * An rc1 server gets the rc1 hello: no `client_id`/`version` (the handshake
+   * settled both), `supported_pair_methods` offering `pairing_psk` (required, #179),
+   * the player support object without `supported_commands` (#177: they live in
+   * `client/state`), the visualizer support object with only `buffer_capacity` and
+   * no `artwork@v1_support` (#195: both configurations live in `client/state`).
+   * Any of those keys would also mark us as a pre-rc1 client, and the server would
+   * answer with the old wire. A pre-rc1 server gets the hello it always got.
+   */
+  private buildClientHello(): ClientHelloPayload {
     const encrypted = this.transport !== null;
-    const payload: ClientHelloPayload = {
+    if (encrypted && !this.legacyWire) {
+      const player = this.playerSupport
+        ? { supported_formats: this.playerSupport.supported_formats, buffer_capacity: this.playerSupport.buffer_capacity }
+        : undefined;
+      const visualizer = this.visualizerSupport ? { buffer_capacity: this.visualizerSupport.buffer_capacity } : undefined;
+      return {
+        name: this.clientName,
+        supported_roles: this.roles,
+        device_info: this.deviceInfo,
+        supported_pair_methods: { pairing_psk: {} },
+        // We do not pair, so the honest answer is "unpaired welcome".
+        unpaired_access: { enabled: true },
+        ['player@v1_support']: this.roles.includes(Roles.PLAYER) ? player : undefined,
+        ['visualizer@v1_support']: this.roles.includes(Roles.VISUALIZER) ? visualizer : undefined,
+        ['visualizer@_draft_r1_support']: this.roles.includes(Roles.VISUALIZER_DRAFT_R1)
+          ? this.visualizerSupport
+          : undefined,
+        ['source@v1_support']: this.roles.includes(Roles.SOURCE) ? this.sourceSupport : undefined,
+      } as ClientHelloPayload;
+    }
+    return {
       /*
        * Under encryption the identity came from `client/init` and the handshake
        * proved it, so repeating it here is at best redundant and at worst a
@@ -578,8 +666,6 @@ export class SendspinClient {
         : undefined,
       ['source@v1_support']: this.roles.includes(Roles.SOURCE) ? this.sourceSupport : undefined,
     } as ClientHelloPayload;
-    const message: ClientHelloMessage = { type: 'client/hello', payload };
-    await this.sendMessage(message);
   }
 
   private async sendTimeMessage(): Promise<void> {
@@ -711,8 +797,14 @@ export class SendspinClient {
     if (!this.streamActive) return;
 
     if (messageType === BinaryMessageType.AUDIO_CHUNK) {
-      const chunk = payload.subarray(BINARY_HEADER_SIZE);
-      this.handleAudioChunk(header.timestampUs, chunk);
+      if (this.legacyWire) {
+        this.handleAudioChunk(header.timestampUs, payload.subarray(BINARY_HEADER_SIZE));
+        return;
+      }
+      // rc1 (#167): `[0x04][timestamp int64][send_ahead uint32][payload]`.
+      if (payload.length < PLAYER_AUDIO_HEADER_SIZE) return;
+      const audio = unpackPlayerAudioHeader(payload);
+      this.handleAudioChunk(audio.timestampUs, payload.subarray(PLAYER_AUDIO_HEADER_SIZE), audio.sendAheadUs);
     }
   }
 
@@ -827,11 +919,11 @@ export class SendspinClient {
     this.currentAudioFormat = format;
   }
 
-  private handleAudioChunk(timestampUs: number, payload: Buffer): void {
+  private handleAudioChunk(timestampUs: number, payload: Buffer, sendAheadUs?: number): void {
     if (!this.currentAudioFormat) return;
     for (const cb of [...this.audioChunkCallbacks]) {
       try {
-        cb(timestampUs, payload, this.currentAudioFormat);
+        cb(timestampUs, payload, this.currentAudioFormat, sendAheadUs);
       } catch {
         // ignore individual callback failures
       }
@@ -917,6 +1009,8 @@ export class SendspinClient {
     this.ws = undefined;
     this.timeFilter.reset();
     this.serverInfo = undefined;
+    this.transport = null;
+    this.legacyWire = true;
     this.streamActive = false;
     this.currentAudioFormat = undefined;
     this.currentPlayer = undefined;
