@@ -567,6 +567,12 @@ export interface ClientCommandMessage {
   payload: ClientCommandPayload;
 }
 
+/** Client -> Server (1.0.0-rc1, #209): leave the current group. No payload fields. */
+export interface ClientLeaveMessage {
+  type: 'client/leave';
+  payload: Record<string, never>;
+}
+
 export interface ClientGoodbyePayload {
   reason: GoodbyeReason;
 }
@@ -796,6 +802,7 @@ export const STREAM_END_ROLE_FAMILIES: readonly string[] = ['player', 'artwork',
 
 export type ClientOutboundMessage =
   | ClientHelloMessage
+  | ClientLeaveMessage
   | ClientTimeMessage
   | ClientStateMessage
   | ClientCommandMessage

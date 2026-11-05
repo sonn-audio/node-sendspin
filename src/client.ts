@@ -751,6 +751,22 @@ export class SendspinClient {
     await this.sendMessage(message);
   }
 
+  /**
+   * Leave the current group, e.g. for interruptible local playback, staying
+   * available (`client/leave`, rc1 #209). The server moves this client to a solo,
+   * stopped group, back only through a `switch`. A pre-rc1 server has no such
+   * message; it gets the availability flap that meant the same thing there.
+   */
+  async sendLeave(): Promise<void> {
+    if (!this.isConnected) throw new Error('Client is not connected');
+    if (this.legacyWire) {
+      await this.sendLegacyPlayerState({ state: ClientStateType.EXTERNAL_SOURCE });
+      await this.sendLegacyPlayerState({ state: ClientStateType.SYNCHRONIZED });
+      return;
+    }
+    await this.sendMessage({ type: 'client/leave', payload: {} });
+  }
+
   /** Whether a source stream is open (between client-stream start and end). */
   get isSourceStreamActive(): boolean {
     return this.sourceStreamActive;
