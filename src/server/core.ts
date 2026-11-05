@@ -146,16 +146,30 @@ export class SendspinCore {
     });
 
     ws.on('message', (data, isBinary) => {
-      if (isBinary) {
-        session.handleBinary(data);
-      } else {
-        session.handleText(data.toString());
-        const info = session.getClientId();
-        if (info && !session.hasHooksAttached()) {
-          const entry = this.hooksByClientId.get(info);
-          if (entry) {
-            session.setHooks(entry.hooks, entry.context);
+      /*
+       * Nothing a peer sends may throw out of here: an exception escaping a socket
+       * handler is uncaught, and a host that treats those as fatal (sonn core
+       * shuts down) would let any peer stop the server with one message. The
+       * session already refuses malformed input; this is the backstop for a bug.
+       */
+      try {
+        if (isBinary) {
+          session.handleBinary(data);
+        } else {
+          session.handleText(data.toString());
+          const info = session.getClientId();
+          if (info && !session.hasHooksAttached()) {
+            const entry = this.hooksByClientId.get(info);
+            if (entry) {
+              session.setHooks(entry.hooks, entry.context);
+            }
           }
+        }
+      } catch {
+        try {
+          ws.close(1011, 'internal error');
+        } catch {
+          /* ignore */
         }
       }
     });

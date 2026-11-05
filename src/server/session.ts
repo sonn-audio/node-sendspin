@@ -102,6 +102,17 @@ export interface SendspinServerInfo {
   name: string;
 }
 
+/** Client-to-server types this session acts on; one of these without a payload object is malformed. */
+const KNOWN_CLIENT_MESSAGE_TYPES = new Set([
+  'client/hello',
+  'client/time',
+  'client/state',
+  'client/command',
+  'client/goodbye',
+  'client_stream/start',
+  'stream/request-format',
+]);
+
 const DEFAULT_SERVER_INFO: SendspinServerInfo = { serverId: 'server', name: 'Sendspin Server' };
 
 const clampU16 = (v: number): number => Math.max(0, Math.min(65535, Math.round(v)));
@@ -585,48 +596,101 @@ export class SendspinSession {
     this.dispatchText(text);
   }
 
+  /**
+   * Parse and route one JSON message, never letting a bad one escape.
+   *
+   * A peer controls every byte here, so nothing it sends may throw out of the
+   * socket handler: in sonn core an uncaught exception shuts the whole server
+   * down. rc1 lets a receiver ignore an unknown `type` only when the message is a
+   * JSON object with a `type` string and a `payload` object (#289); anything else
+   * is not a Sendspin message at all.
+   */
   private dispatchText(text: string): void {
-    let msg: ClientInboundMessage & { type: string };
+    let msg: unknown;
     try {
       msg = JSON.parse(text);
     } catch {
+      this.rejectMalformed('sent a message that is not valid JSON');
       return;
     }
-    if (!this.ready) {
-      if (msg.type !== 'client/hello') {
-        try {
-          this.ws.close(1008, 'expected client/hello first');
-        } catch {
-          /* ignore */
-        }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof (msg as any).type !== 'string') {
+      this.rejectMalformed('sent a message that is not a valid message envelope');
+      return;
+    }
+    const type: string = (msg as any).type;
+    let payload: unknown = (msg as any).payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      if (payload === undefined && type === 'client_stream/end') {
+        // Older sources send this one without a payload; the reference tolerates it.
+        this.flagNoncompliance(`sent ${type} without a payload object`);
+        payload = {};
+      } else if (!this.ready || KNOWN_CLIENT_MESSAGE_TYPES.has(type)) {
+        this.rejectMalformed(`sent ${type} without a payload object`);
+        return;
+      } else {
+        this.flagNoncompliance(`sent ${type} without a payload object`);
         return;
       }
-      this.handleHello((msg as any).payload);
+    }
+    try {
+      this.routeMessage(type, payload as any);
+    } catch (error) {
+      // A field of the wrong shape deeper inside a known message. Skip it rather
+      // than take the process down; the peer is told nothing, as for any ignore.
+      this.flagNoncompliance(`sent a malformed ${type}: ${(error as Error)?.message ?? String(error)}`);
+    }
+  }
+
+  /**
+   * Answer a message that is not a Sendspin message.
+   *
+   * rc1 peers are closed, as the spec has it (a type-0 body that is not a JSON
+   * object with a `type` string and a `payload` object is a protocol error). A
+   * legacy, plaintext peer keeps today's treatment, which is to skip it.
+   */
+  private rejectMalformed(reason: string): void {
+    this.flagNoncompliance(reason);
+    if (this.noisePhase === 'encrypted' && !this.legacyWire) {
+      this.closeWith(1002, 'malformed message');
+    }
+  }
+
+  private routeMessage(type: string, payload: any): void {
+    if (!this.ready) {
+      if (type === 'client/goodbye') {
+        this.handleClientGoodbye(payload);
+        return;
+      }
+      if (type !== 'client/hello') {
+        this.closeWith(1008, 'expected client/hello first');
+        return;
+      }
+      this.handleHello(payload);
       return;
     }
-    switch (msg.type) {
+    switch (type) {
       case 'client/hello':
         break;
       case 'client/time':
-        this.handleClientTime((msg as ClientTimeMessage).payload);
+        this.handleClientTime(payload as ClientTimeMessage['payload']);
         break;
       case 'client/state':
-        this.handleClientState((msg as ClientStateMessage).payload);
+        this.handleClientState(payload as ClientStateMessage['payload']);
         break;
       case 'client/command':
-        this.handleClientCommand((msg as ClientCommandMessage).payload);
+        this.handleClientCommand(payload);
         break;
       case 'client/goodbye':
-        this.handleClientGoodbye((msg as ClientGoodbyeMessage).payload);
+        this.handleClientGoodbye(payload as ClientGoodbyeMessage['payload']);
         break;
       case 'client_stream/start':
-        this.handleClientStreamStart((msg as ClientStreamStartMessage).payload);
+        this.handleClientStreamStart(payload as ClientStreamStartMessage['payload']);
         break;
       case 'client_stream/end':
         this.handleClientStreamEnd();
         break;
       case 'stream/request-format':
-        this.handleStreamRequestFormat((msg as StreamRequestFormatMessage).payload);
+        this.handleStreamRequestFormat(payload as StreamRequestFormatPayload);
         break;
       default:
         break;
