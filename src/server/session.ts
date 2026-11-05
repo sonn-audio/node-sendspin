@@ -963,7 +963,15 @@ export class SendspinSession {
       this.legacyVisualizer = ['types', 'rate_max', 'spectrum'].some((key) => key in visualizerSupport);
       this.visualizerSupport = this.parseVisualizerSupport(visualizerSupport);
     }
-    this.initialStateRequired = this.roles.includes(Roles.PLAYER);
+    /*
+     * Hold `onIdentified` for the initial `client/state`.
+     *
+     * Every rc1 client with active roles sends one, and it carries the role
+     * objects (an artwork client's channels among them) a consumer needs before it
+     * can stream anything. A legacy peer only owed it with the player role.
+     */
+    this.initialStateRequired =
+      this.roles.includes(Roles.PLAYER) || (!this.legacyWire && this.roles.length > 0);
     this.applyPreferredStreamFormat();
     this.ready = true;
     this.sendServerHello();
@@ -1866,22 +1874,29 @@ export class SendspinSession {
     this.sendStreamFormat();
   }
 
+  /**
+   * Flag a client whose initial `client/state` is late, without dropping it.
+   *
+   * rc1 sets no deadline, and spec main (#349) has a player or source hold that
+   * state until its clock has converged, so a slow first state is legitimate. The
+   * reference flags it and lets the client in; closing here turned a slow Wi-Fi
+   * sync into a reconnect loop. The state still counts whenever it arrives.
+   */
   private startInitialStateTimeout(): void {
-    if (!this.roles.includes(Roles.PLAYER)) {
+    if (!this.initialStateRequired) {
       return;
     }
     if (this.initialStateReceived || this.initialStateTimer) {
       return;
     }
     this.initialStateTimer = setTimeout(() => {
+      this.initialStateTimer = null;
       if (this.initialStateReceived) {
         return;
       }
-      try {
-        this.ws.close(1008, 'initial state timeout');
-      } catch {
-        /* ignore */
-      }
+      this.flagNoncompliance('did not send the required initial client/state in time');
+      this.initialStateRequired = false;
+      this.maybeNotifyIdentified();
     }, 5000);
   }
 
