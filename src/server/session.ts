@@ -198,7 +198,10 @@ export interface SendspinPlayerStateUpdate {
    * arrived. Undefined only while a client has said nothing either way.
    */
   available?: boolean;
-  /** @deprecated Raw legacy enum, present only when the client sent it. Prefer {@link available}. */
+  /**
+   * @deprecated The legacy enum: as the client sent it, or for an rc1 client (which
+   * sends only `available`) derived from that. Prefer {@link available}.
+   */
   state?: ClientStateType;
   volume?: number;
   muted?: boolean;
@@ -352,7 +355,11 @@ export class SendspinSession {
   /** The one transfer allowed in flight across all channels. */
   private artworkInFlight: { channel: number; cancelled: boolean } | null = null;
   private artworkPumping = false;
+  /** Images sent while the artwork `stream/start` was held, sent once it goes out. */
+  private readonly artworkHeld = new Map<number, Buffer>();
   private visualizerSupport: VisualizerSupport | null = null;
+  /** An rc1 visualizer's stream config arrived in `client/state` (#195). */
+  private visualizerStateReceived = false;
   /** Last visualizer@v1 config we announced, so a renegotiation can patch it. */
   private visualizerStreamConfig: VisualizerStreamConfig | null = null;
   private expectVolume = false;
@@ -363,6 +370,10 @@ export class SendspinSession {
   private statePlayerCommands: string[] | null = null;
   /** A `client/state` carrying the player object has arrived; no player command may precede it. */
   private playerStateReceived = false;
+  /** Stream starts asked for while rc1 forbade them, flushed once a client/state allows them. */
+  private readonly pendingStarts = new Set<StreamFamily>();
+  /** The visualizer config of a pending visualizer start. */
+  private pendingVisualizerConfig: VisualizerStreamConfig | null = null;
   /** The group id and name last sent an rc1 peer, to fill an update that omits them. */
   private lastGroup: { groupId: string; groupName: string } | null = null;
   /** The format the player's latest `client/state` prefers (#195), or null for no preference. */
@@ -1137,10 +1148,18 @@ export class SendspinSession {
      * eventually send only the boolean — reading just one field means a client
      * that reports being busy is heard by nobody.
      */
+    const wasAvailable = this.available;
+    if (typeof payload.available !== 'boolean' && !this.legacyWire) {
+      this.flagNoncompliance('client/state did not carry available');
+    }
     if (typeof payload.available === 'boolean') {
       this.available = payload.available;
     } else if (state !== undefined) {
       this.available = state !== ClientStateType.EXTERNAL_SOURCE;
+    }
+    if (!this.legacyWire && wasAvailable === true && this.available === false) {
+      // rc1: when a client becomes unavailable the server MUST end its active streams.
+      this.sendStreamEnd();
     }
     /*
      * Remember the timing fields rather than passing this message's copy through.
@@ -1171,11 +1190,19 @@ export class SendspinSession {
       }
       this.maybeNotifyIdentified();
     }
+    this.flushPendingStarts();
     const update: SendspinPlayerStateUpdate = {
       clientId: this.clientId,
       roles,
       available: this.available,
-      state,
+      /*
+       * rc1 clients send only `available`; hosts written against the old enum
+       * (sonn core among them) react to `state`, so derive it rather than leave
+       * them deaf to a client that went busy elsewhere.
+       */
+      state: state ?? (this.legacyWire || this.available === undefined
+        ? undefined
+        : this.available ? ClientStateType.SYNCHRONIZED : ClientStateType.EXTERNAL_SOURCE),
       volume: payload.player?.volume,
       muted: payload.player?.muted,
       staticDelayMs: this.staticDelayMs,
@@ -1553,6 +1580,7 @@ export class SendspinSession {
       ...format,
     };
     this.streamFormat = merged;
+    if (this.holdStreamStart('player')) return;
     const player: StreamStartPlayer = {
       codec: merged.codec,
       sample_rate: merged.sampleRate,
@@ -1568,6 +1596,7 @@ export class SendspinSession {
 
   private sendStreamFormat(): void {
     if (!this.ready) return;
+    if (this.holdStreamStart('player')) return;
     const merged = this.streamFormat;
     const player: StreamStartPlayer = {
       codec: merged.codec,
@@ -1637,6 +1666,14 @@ export class SendspinSession {
       this.streamGeneration += 1;
       this.sendJson(message);
       return;
+    }
+    const wanted = roles ? roles.map((role) => String(role).split('@')[0]) : STREAM_END_ROLE_FAMILIES;
+    for (const family of [...this.pendingStarts]) {
+      if (wanted.includes(family)) this.pendingStarts.delete(family);
+    }
+    if (wanted.includes('artwork')) {
+      this.artworkStartPending = false;
+      this.artworkHeld.clear();
     }
     const targets = this.activeTargets(roles, STREAM_END_ROLE_FAMILIES);
     if (!targets.length) return;
@@ -1709,6 +1746,8 @@ export class SendspinSession {
   sendPcmAudioFrame(frame: SendspinPcmFrame): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     this.ensureStreamStarted();
+    // rc1: "Servers MUST NOT send audio messages outside an active player stream."
+    if (!this.legacyWire && !this.activeStream) return;
     const build = (): Buffer => {
       const ts = frame.timestampUs ?? serverNowUs();
       const header = this.legacyWire
@@ -2062,6 +2101,11 @@ export class SendspinSession {
     }
     if (!this.roles.includes(Roles.ARTWORK)) return;
     const configs = this.artworkStreamConfigs;
+    if (!configs && (this.artworkStartPending || this.pendingStarts.has('artwork'))) {
+      // The stream/start is waiting for the client's state; the image goes out after it.
+      this.artworkHeld.set(channel, imageData ?? Buffer.alloc(0));
+      return;
+    }
     if (!configs || configs[channel]?.source === 'none' || configs[channel] === undefined) return;
     if (this.artworkInFlight?.channel === channel) {
       this.cancelArtworkInFlight();
@@ -2092,6 +2136,7 @@ export class SendspinSession {
       return;
     }
     this.artworkStartPending = false;
+    if (this.holdStreamStart('artwork')) return;
     const next = this.artworkStreamConfigsFor(this.artworkChannels);
     const previous = this.artworkStreamConfigs;
     if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
@@ -2117,6 +2162,13 @@ export class SendspinSession {
       type: 'stream/start',
       payload: { server_transmitted: serverNowUs(), artwork: { channels } },
     });
+    if (this.artworkHeld.size) {
+      for (const [channel, image] of this.artworkHeld) {
+        if (next[channel].source !== 'none') this.artworkQueue.set(channel, image);
+      }
+      this.artworkHeld.clear();
+      void this.pumpArtwork();
+    }
   }
 
   /** Cancel the transfer in flight, if any, so the next announce is legal. */
@@ -2224,6 +2276,10 @@ export class SendspinSession {
   sendVisualizerStreamStartV1(config: VisualizerStreamConfig): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.VISUALIZER)) return;
+    if (this.holdStreamStart('visualizer')) {
+      this.pendingVisualizerConfig = { ...config };
+      return;
+    }
     const visualizer: Record<string, unknown> = {
       types: config.types,
       rate_max: config.rate_max,
@@ -2244,6 +2300,8 @@ export class SendspinSession {
   private sendVisualizerV1(type: BinaryMessageType, payload: Buffer, timestampUs?: number): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.VISUALIZER)) return;
+    // rc1: no visualizer data outside an active visualizer stream.
+    if (!this.legacyWire && !this.activeStreams.has('visualizer')) return;
     const ts = timestampUs ?? serverNowUs();
     this.sendBinary(Buffer.concat([packBinaryHeaderRaw(type, ts), payload]), { allowDrop: true });
   }
@@ -2502,6 +2560,46 @@ export class SendspinSession {
     if (this.activeStream) return;
     if (this.ws.readyState !== WebSocket.OPEN) return;
     this.sendStreamFormat();
+  }
+
+  /**
+   * Whether an rc1 `stream/start` for `family` must wait, recording it as pending if so.
+   *
+   * rc1 messaging.md: the server MUST NOT send `stream/start` unless the latest
+   * `client/state` reports `available: true`, and after activating a role it
+   * MUST wait for that role's `client/state` object before starting its stream.
+   * A held start is sent from {@link flushPendingStarts} once both hold; a role
+   * that is not active is simply refused. A legacy peer is never held.
+   */
+  private holdStreamStart(family: StreamFamily): boolean {
+    if (this.legacyWire) return false;
+    if (!this.roles.some((role) => role.split('@')[0] === family)) return true;
+    const stateReceived =
+      family === 'player' ? this.playerStateReceived
+        : family === 'artwork' ? this.artworkStateReceived || this.legacyArtwork
+          : this.visualizerStateReceived || this.legacyVisualizer || !this.roles.includes(Roles.VISUALIZER);
+    // A client that never reported `available` (flagged when its state arrives) is
+    // taken as available rather than held forever.
+    if (this.initialStateReceived && this.available !== false && stateReceived) return false;
+    this.pendingStarts.add(family);
+    return true;
+  }
+
+  /** Send the stream starts a `client/state` has just allowed. */
+  private flushPendingStarts(): void {
+    if (!this.pendingStarts.size) return;
+    for (const family of [...this.pendingStarts]) {
+      this.pendingStarts.delete(family);
+      if (family === 'player') {
+        this.sendStreamFormat();
+      } else if (family === 'artwork') {
+        this.startArtworkStream();
+      } else if (family === 'visualizer' && this.pendingVisualizerConfig) {
+        const config = this.pendingVisualizerConfig;
+        this.pendingVisualizerConfig = null;
+        this.sendVisualizerStreamStartV1(config);
+      }
+    }
   }
 
   /**
