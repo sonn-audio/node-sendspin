@@ -259,7 +259,14 @@ export class SendspinClient {
        * already settled by the handshake — `server/init` carried the key it then
        * proved. Sending our hello first would leave both sides waiting.
        */
-      await this.runNoiseHandshake(timeoutMs);
+      try {
+        await this.runNoiseHandshake(timeoutMs);
+      } catch (err) {
+        // A refused or failed handshake leaves nothing to say: close and report it
+        // (an `InitRejectedError` carries the server's `server/error` reason).
+        await this.disconnect();
+        throw err;
+      }
       await this.waitForServerHello(timeoutMs);
       await this.sendClientHello();
     } else {

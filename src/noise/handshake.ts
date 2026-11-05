@@ -357,6 +357,11 @@ export function beginClientHandshake(options: {
     clientInit,
     onServerInit: (serverInitText: string): void => {
       const init = parseJson(serverInitText, 'server/init');
+      if (init.type === 'server/error') {
+        // The server refused our client/init and closes after this (#265).
+        const reason = String((init.payload ?? {}).reason ?? 'malformed') as InitRejectReason;
+        throw new InitRejectedError(reason, `server rejected client/init: ${reason}`);
+      }
       if (init.type !== 'server/init') {
         throw new HandshakeAbortedError(`expected server/init, got ${String(init.type)}`);
       }
