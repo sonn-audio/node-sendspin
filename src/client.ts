@@ -44,6 +44,7 @@ import {
   SourceClientCommand,
   SourceCommandPayload,
   SourceStatePayload,
+  STREAM_CLEAR_ROLE_FAMILIES,
 } from './types.js';
 import { BINARY_HEADER_SIZE, packBinaryHeaderRaw, unpackBinaryHeader } from './binary.js';
 import { SendspinTimeFilter } from './time-filter.js';
@@ -128,7 +129,15 @@ export interface SendspinClientEncryption {
   expectedServerId?: string;
 }
 
-const STREAM_CLEAR_ROLES = new Set([Roles.PLAYER, Roles.VISUALIZER]);
+/**
+ * The role family of a role named in `stream/clear` or `stream/end`.
+ *
+ * Those lists carry family names (`'player'`), not the versioned ids of
+ * `supported_roles` (`'player@v1'`); a versioned one is read by its family too.
+ */
+function roleFamily(role: string): string {
+  return role.split('@')[0];
+}
 
 export class SendspinClient {
   private readonly clientId: string;
@@ -741,9 +750,9 @@ export class SendspinClient {
   }
 
   private handleStreamClear(message: StreamClearMessage): void {
-    const roles = message.payload.roles as Roles[] | undefined;
+    const roles = message.payload.roles;
     if (roles) {
-      const invalid = roles.filter((role) => !STREAM_CLEAR_ROLES.has(role));
+      const invalid = roles.filter((role) => !STREAM_CLEAR_ROLE_FAMILIES.includes(roleFamily(role)));
       if (invalid.length) return;
     }
     this.notifyStreamClear(roles);
@@ -751,7 +760,7 @@ export class SendspinClient {
 
   private handleStreamEnd(message: StreamEndMessage): void {
     const roles = message.payload.roles;
-    if (!roles || roles.includes(Roles.PLAYER)) {
+    if (!roles || roles.some((role) => roleFamily(role) === 'player')) {
       this.streamActive = false;
       this.currentPlayer = undefined;
       this.currentAudioFormat = undefined;
