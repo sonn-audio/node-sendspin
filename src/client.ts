@@ -25,7 +25,6 @@ import {
   ClientStreamStartMessage,
   ClientStreamStartSource,
   ClientTimeMessage,
-  ClientTimePayload,
   ClientStateType,
   ControllerCommandPayload,
   GoodbyeReason,
@@ -144,6 +143,18 @@ function artworkStateChannel(channel: ArtworkChannel): ClientStateArtworkChannel
     width: channel.media_width,
     height: channel.media_height,
   };
+}
+
+/** Messages per time-sync burst: the spec's minimum. */
+const TIME_BURST_SIZE = 8;
+/** How long a burst waits for one `server/time` before giving up on the burst. */
+const TIME_REPLY_TIMEOUT_MS = 1000;
+
+/** One `server/time` exchange, measured. */
+interface TimeSample {
+  measurement: number;
+  maxError: number;
+  receivedUs: number;
 }
 
 /** Round and clamp a reported duration to 0..max ms. */
@@ -329,6 +340,9 @@ export class SendspinClient {
 
   private readerClosed = false;
   private timeSyncTimer: NodeJS.Timeout | null = null;
+  /** The `client/time` exchange awaiting its reply; one at a time, as bursts send them. */
+  private pendingTimeExchange: { clientTransmitted: number; finish: (sample: TimeSample | null) => void } | null = null;
+  private timeSyncResolve?: () => void;
 
   private metadataCallbacks = new Set<MetadataCallback>();
   private groupCallbacks = new Set<GroupUpdateCallback>();
@@ -496,10 +510,24 @@ export class SendspinClient {
       this.activated = true;
     }
 
+    if (this.legacyWire) {
+      await this.sendInitialState();
+      this.scheduleTimeSync(0);
+      return;
+    }
+    /*
+     * A client with an active player or source MUST NOT send its initial
+     * `client/state` until its time filter has converged (spec main #349), so the
+     * first state the server sees already reflects a usable clock.
+     */
+    this.scheduleTimeSync(0);
+    if (this.isRoleActive('player') || this.isRoleActive('source')) {
+      if (!(await this.waitForTimeSync(timeoutMs))) {
+        await this.disconnect();
+        throw new Error('Timed out waiting for clock synchronisation');
+      }
+    }
     await this.sendInitialState();
-
-    await this.sendTimeMessage();
-    this.scheduleTimeSync();
   }
 
   /**
@@ -1117,12 +1145,58 @@ export class SendspinClient {
     };
   }
 
-  private async sendTimeMessage(): Promise<void> {
-    if (!this.isConnected) return;
-    const nowUs = this.nowUs();
-    const payload: ClientTimePayload = { client_transmitted: nowUs };
-    const message: ClientTimeMessage = { type: 'client/time', payload };
-    await this.sendMessage(message);
+  /** One `client/time` exchange: the measurement of its reply, or null if none came in time. */
+  private async timeExchange(timeoutMs: number): Promise<TimeSample | null> {
+    if (!this.isConnected) return null;
+    return new Promise<TimeSample | null>((resolve) => {
+      const finish = (sample: TimeSample | null): void => {
+        clearTimeout(timer);
+        if (this.pendingTimeExchange?.finish === finish) this.pendingTimeExchange = null;
+        resolve(sample);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      const clientTransmitted = this.nowUs();
+      this.pendingTimeExchange = { clientTransmitted, finish };
+      const message: ClientTimeMessage = { type: 'client/time', payload: { client_transmitted: clientTransmitted } };
+      this.sendMessage(message).catch(() => finish(null));
+    });
+  }
+
+  /**
+   * One burst (messaging.md "Clock Synchronization", spec main): at least 8
+   * `client/time` messages, each sent once the previous reply arrived, and only
+   * the measurement with the lowest `max_error` goes into the filter. A burst a
+   * server stops answering ends early with what it has.
+   */
+  private async runTimeBurst(): Promise<void> {
+    let best: TimeSample | null = null;
+    for (let i = 0; i < TIME_BURST_SIZE && this.isConnected; i += 1) {
+      const sample = await this.timeExchange(TIME_REPLY_TIMEOUT_MS);
+      if (!sample) break;
+      if (sample.maxError > 0 && (!best || sample.maxError < best.maxError)) best = sample;
+    }
+    if (!best || !this.isConnected) return;
+    this.timeFilter.update(best.measurement, best.maxError, best.receivedUs);
+    if (this.timeFilter.isSynchronized) {
+      const wake = this.timeSyncResolve;
+      this.timeSyncResolve = undefined;
+      wake?.();
+    }
+  }
+
+  /** Resolves true once the time filter has converged, false on timeout. */
+  private async waitForTimeSync(timeoutMs: number): Promise<boolean> {
+    if (this.timeFilter.isSynchronized) return true;
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        this.timeSyncResolve = undefined;
+        resolve(false);
+      }, timeoutMs);
+      this.timeSyncResolve = () => {
+        clearTimeout(timer);
+        resolve(this.timeFilter.isSynchronized);
+      };
+    });
   }
 
   private async sendMessage(message: ClientOutboundMessage): Promise<void> {
@@ -1166,12 +1240,13 @@ export class SendspinClient {
    * server half, and the encrypted path reads its frames elsewhere.
    */
   private handleWsMessage(data: WebSocket.RawData, isBinary = true): void {
+    const receivedUs = this.nowUs();
     if (this.transport) {
-      this.handleEncryptedFrame(Buffer.from(data as Buffer));
+      this.handleEncryptedFrame(Buffer.from(data as Buffer), receivedUs);
       return;
     }
     if (!isBinary) {
-      void this.handleJsonMessage(data.toString());
+      void this.handleJsonMessage(data.toString(), receivedUs);
       return;
     }
     if (data instanceof Buffer || data instanceof Uint8Array) {
@@ -1181,7 +1256,7 @@ export class SendspinClient {
   }
 
   /** Decrypt one transport frame and route it as if it had arrived in the clear. */
-  private handleEncryptedFrame(frame: Buffer): void {
+  private handleEncryptedFrame(frame: Buffer, receivedUs = this.nowUs()): void {
     if (!this.transport) return;
     let decoded;
     try {
@@ -1194,13 +1269,13 @@ export class SendspinClient {
     }
     if (!decoded) return; // A fragment; the message is still being assembled.
     if (decoded.kind === 'text') {
-      void this.handleJsonMessage(decoded.data);
+      void this.handleJsonMessage(decoded.data, receivedUs);
       return;
     }
     this.handleBinaryMessage(decoded.data);
   }
 
-  private async handleJsonMessage(raw: string): Promise<void> {
+  private async handleJsonMessage(raw: string, receivedUs = this.nowUs()): Promise<void> {
     let message: ServerInboundMessage & { type: string };
     try {
       message = JSON.parse(raw);
@@ -1216,7 +1291,7 @@ export class SendspinClient {
         await this.handleServerActivate((message as ServerActivateMessage).payload);
         break;
       case 'server/time':
-        this.handleServerTime((message as ServerTimeMessage).payload);
+        this.handleServerTime((message as ServerTimeMessage).payload, receivedUs);
         break;
       case 'stream/start':
         await this.handleStreamStart(message as StreamStartMessage);
@@ -1426,11 +1501,16 @@ export class SendspinClient {
     this.serverHelloResolve = undefined;
   }
 
-  private handleServerTime(payload: ServerTimePayload): void {
-    const nowUs = this.nowUs();
-    const offset = ((payload.server_received - payload.client_transmitted) + (payload.server_transmitted - nowUs)) / 2;
-    const delay = ((nowUs - payload.client_transmitted) - (payload.server_transmitted - payload.server_received)) / 2;
-    this.timeFilter.update(Math.round(offset), Math.round(delay), nowUs);
+  /**
+   * A `server/time` reply, taken with the time its frame arrived (spec main #298,
+   * "Receive timestamps": at transport arrival, before decryption). Only the reply
+   * to the exchange in flight counts; the burst decides what the filter gets.
+   */
+  private handleServerTime(payload: ServerTimePayload, receivedUs: number): void {
+    const pending = this.pendingTimeExchange;
+    if (!pending || payload?.client_transmitted !== pending.clientTransmitted) return;
+    const { measurement, maxError } = SendspinTimeFilter.measure(payload, receivedUs);
+    pending.finish({ measurement, maxError, receivedUs });
   }
 
   private async handleStreamStart(message: StreamStartMessage): Promise<void> {
@@ -1460,7 +1540,6 @@ export class SendspinClient {
       this.currentPlayer = player;
       if (!isFormatUpdate) {
         this.notifyStreamStart(message);
-        await this.sendTimeMessage();
         return;
       }
     }
@@ -1635,17 +1714,17 @@ export class SendspinClient {
     }
   }
 
-  private scheduleTimeSync(): void {
+  private scheduleTimeSync(delayMs = this.computeTimeSyncInterval()): void {
     this.stopTimeSync();
-    const interval = this.computeTimeSyncInterval();
     this.timeSyncTimer = setTimeout(async () => {
+      this.timeSyncTimer = null;
       try {
-        await this.sendTimeMessage();
+        await this.runTimeBurst();
       } catch {
         // ignore send failures to keep loop alive
       }
-      this.scheduleTimeSync();
-    }, interval);
+      if (this.isConnected && !this.timeSyncTimer) this.scheduleTimeSync();
+    }, delayMs);
   }
 
   private stopTimeSync(): void {
@@ -1655,13 +1734,14 @@ export class SendspinClient {
     }
   }
 
+  /** Time between bursts: back to back until the filter converges, then by its error, never over 10 s. */
   private computeTimeSyncInterval(): number {
-    if (!this.timeFilter.isSynchronized) return 200;
+    if (!this.timeFilter.isSynchronized) return 0;
     const error = this.timeFilter.error;
-    if (error < 1_000) return 3000;
-    if (error < 2_000) return 1000;
-    if (error < 5_000) return 500;
-    return 200;
+    if (error < 1_000) return 5000;
+    if (error < 2_000) return 2000;
+    if (error < 5_000) return 1000;
+    return 500;
   }
 
   private nowUs(): number {
@@ -1670,6 +1750,11 @@ export class SendspinClient {
 
   private cleanup(): void {
     this.stopTimeSync();
+    this.pendingTimeExchange?.finish(null);
+    this.pendingTimeExchange = null;
+    const wakeTimeSync = this.timeSyncResolve;
+    this.timeSyncResolve = undefined;
+    wakeTimeSync?.();
     this.ws?.removeAllListeners();
     this.ws = undefined;
     this.timeFilter.reset();
