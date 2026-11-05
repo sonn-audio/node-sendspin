@@ -109,6 +109,7 @@ const KNOWN_CLIENT_MESSAGE_TYPES = new Set([
   'client/state',
   'client/command',
   'client/goodbye',
+  'client-stream/start',
   'client_stream/start',
   'stream/request-format',
 ]);
@@ -620,7 +621,7 @@ export class SendspinSession {
     const type: string = (msg as any).type;
     let payload: unknown = (msg as any).payload;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      if (payload === undefined && type === 'client_stream/end') {
+      if (payload === undefined && (type === 'client_stream/end' || type === 'client-stream/end')) {
         // Older sources send this one without a payload; the reference tolerates it.
         this.flagNoncompliance(`sent ${type} without a payload object`);
         payload = {};
@@ -683,10 +684,22 @@ export class SendspinSession {
       case 'client/goodbye':
         this.handleClientGoodbye(payload as ClientGoodbyeMessage['payload']);
         break;
-      case 'client_stream/start':
+      case 'client-stream/start':
         this.handleClientStreamStart(payload as ClientStreamStartMessage['payload']);
         break;
+      case 'client_stream/start':
+        if (!this.legacyWire) {
+          this.flagNoncompliance('sent client_stream/start, superseded by client-stream/start');
+        }
+        this.handleClientStreamStart(payload as ClientStreamStartMessage['payload']);
+        break;
+      case 'client-stream/end':
+        this.handleClientStreamEnd();
+        break;
       case 'client_stream/end':
+        if (!this.legacyWire) {
+          this.flagNoncompliance('sent client_stream/end, superseded by client-stream/end');
+        }
         this.handleClientStreamEnd();
         break;
       case 'stream/request-format':
@@ -907,16 +920,14 @@ export class SendspinSession {
       }
       return;
     }
-    if (this.roles.includes(Roles.SOURCE) && !sourceSupport) {
-      try {
-        this.ws.close(1008, 'missing source support');
-      } catch {
-        /* ignore */
-      }
-      return;
+    // `source@v1_support` is no longer required (spec #335 removed it); an absent one reads as `{}`.
+    if (this.roles.includes(Roles.SOURCE) && !sourceSupport && this.legacyWire) {
+      this.flagNoncompliance('legacy hello activated source without source@v1_support');
     }
     this.playerSupport = playerSupport || {};
-    this.sourceSupport = this.normalizeSourceSupport(sourceSupport);
+    this.sourceSupport = this.roles.includes(Roles.SOURCE)
+      ? (this.normalizeSourceSupport(sourceSupport) ?? {})
+      : this.normalizeSourceSupport(sourceSupport);
     this.deviceInfo = payload?.device_info && typeof payload.device_info === 'object'
       ? (payload.device_info as DeviceInfo)
       : null;

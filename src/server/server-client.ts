@@ -273,7 +273,6 @@ export class ServerClient extends EventEmitter {
       (payload as any)['visualizer@v1_support'] ??
       (payload as any).visualizer_support ??
       null;
-    const sourceSupport = (payload as any)['source@v1_support'] ?? (payload as any).source_support ?? null;
     if (this.activeRoles.includes(Roles.PLAYER) && !playerSupport) {
       this.closeWithReason('missing player support');
       return;
@@ -284,10 +283,6 @@ export class ServerClient extends EventEmitter {
     }
     if (this.activeRoles.includes(Roles.VISUALIZER) && !visualizerSupport) {
       this.closeWithReason('missing visualizer support');
-      return;
-    }
-    if (this.activeRoles.includes(Roles.SOURCE) && !sourceSupport) {
-      this.closeWithReason('missing source support');
       return;
     }
 

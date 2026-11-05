@@ -283,13 +283,15 @@ export interface ClientStreamStartPayload {
 
 /** Client -> Server: a source client announces its active input stream format. */
 export interface ClientStreamStartMessage {
-  type: 'client_stream/start';
+  /** `client-stream/start` since 1.0.0-rc1 (#163); the underscore spelling is what older sources send. */
+  type: 'client-stream/start' | 'client_stream/start';
   payload: ClientStreamStartPayload;
 }
 
 /** Client -> Server: a source client ends its input stream. Payload-less per spec. */
 export interface ClientStreamEndMessage {
-  type: 'client_stream/end';
+  /** `client-stream/end` since 1.0.0-rc1 (#163); the underscore spelling is what older sources send. */
+  type: 'client-stream/end' | 'client_stream/end';
   payload?: Record<string, never>;
 }
 
