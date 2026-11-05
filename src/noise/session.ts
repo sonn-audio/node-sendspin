@@ -125,6 +125,13 @@ class CipherState {
     return this.key !== null;
   }
 
+  clone(): CipherState {
+    const copy = new CipherState(this.suite);
+    copy.key = this.key ? Buffer.from(this.key) : null;
+    copy.nonce = this.nonce;
+    return copy;
+  }
+
   encryptWithAd(ad: Buffer, plaintext: Buffer): Buffer {
     if (!this.key) return plaintext;
     if (this.nonce > MAX_NONCE) throw new NoiseError('nonce exhausted');
@@ -170,7 +177,16 @@ class CipherState {
 class SymmetricState {
   private chainingKey: Buffer;
   h: Buffer;
-  readonly cipher: CipherState;
+  cipher: CipherState;
+
+  clone(): SymmetricState {
+    const copy = Object.create(SymmetricState.prototype) as SymmetricState;
+    (copy as { suite: NoiseCipherSuite }).suite = this.suite;
+    copy.chainingKey = Buffer.from(this.chainingKey);
+    copy.h = Buffer.from(this.h);
+    copy.cipher = this.cipher.clone();
+    return copy;
+  }
 
   constructor(protocolName: string, readonly suite: NoiseCipherSuite) {
     const name = Buffer.from(protocolName, 'ascii');
@@ -326,6 +342,37 @@ export class NoiseSession {
   /** The client side: may learn the PSK from message 1. */
   static asResponder(options: NoiseSessionOptions): NoiseSession {
     return NoiseSession.build(options, false);
+  }
+
+  /**
+   * A copy of this session at its current point, to continue with another PSK.
+   *
+   * KKpsk2 mixes the PSK only at message 2, so an initiator that fails to verify
+   * message 2 against the PSK it named can re-verify the very same message 2
+   * against the Sentinel from a fork taken before the first attempt: the Sentinel
+   * Fallback of connection.md (aiosendspin `fork_at_message_2`). Only valid before
+   * message 2 has been read or written.
+   */
+  forkWithPsk(psk: Buffer): NoiseSession {
+    if (this.messageIndex !== 1 || this.handshakeComplete) {
+      throw new NoiseError('a session can only be forked between messages 1 and 2');
+    }
+    if (psk.length !== PSK_SIZE) throw new NoiseError('psk must be 32 bytes');
+    const copy = Object.create(NoiseSession.prototype) as NoiseSession;
+    Object.assign(copy, this);
+    const fields = copy as unknown as {
+      state: SymmetricState;
+      ephemeral: { privateRaw: Buffer; publicRaw: Buffer } | null;
+      remoteEphemeral: Buffer | null;
+      psk: Buffer | null;
+    };
+    fields.state = this.state.clone();
+    fields.ephemeral = this.ephemeral
+      ? { privateRaw: Buffer.from(this.ephemeral.privateRaw), publicRaw: Buffer.from(this.ephemeral.publicRaw) }
+      : null;
+    fields.remoteEphemeral = this.remoteEphemeral ? Buffer.from(this.remoteEphemeral) : null;
+    fields.psk = Buffer.from(psk);
+    return copy;
   }
 
   /** Supply the real PSK between reading message 1 and writing message 2. */

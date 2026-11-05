@@ -32,6 +32,7 @@ import { NoiseTransport } from './wire.js';
 /** Raised when the handshake cannot complete. The caller closes the socket silently. */
 export class HandshakeAbortedError extends Error {}
 
+
 /** How a connection was admitted, which is what its trust ultimately rests on. */
 export enum PskCategory {
   /** The published Sentinel PSK: authenticates nothing. Unpaired playback only. */
@@ -94,6 +95,13 @@ export interface HandshakeResult {
   handshakeHash: Buffer;
   /** The prologue, kept so a re-handshake can reuse it. */
   prologue: Buffer;
+  /**
+   * Message 2 did not verify against the PSK message 1 named, but did against the
+   * Sentinel (connection.md "Sentinel Fallback"): the client no longer holds the
+   * credential this server offered. `psk` is then the Sentinel, and the server MUST
+   * NOT declare `'playback'` or activate roles while it keeps that credential.
+   */
+  credentialMismatch?: boolean;
 }
 
 /** What the driver wants sent, in order, as cleartext TEXT frames. */
@@ -198,23 +206,35 @@ export async function beginServerHandshake(options: {
       } catch {
         throw new HandshakeAbortedError('malformed Noise message 2 encoding');
       }
+      // Taken before the first attempt mutates the session (see forkWithPsk).
+      const fallback = resolved.category === PskCategory.SENTINEL ? null : session.forkWithPsk(SENTINEL_PSK);
       let plaintext: Buffer;
+      let finished = session;
+      let credentialMismatch = false;
       try {
         plaintext = session.readMessage(ciphertext);
       } catch {
-        throw new HandshakeAbortedError('Noise message 2 failed authentication');
+        if (!fallback) throw new HandshakeAbortedError('Noise message 2 failed authentication');
+        try {
+          plaintext = fallback.readMessage(ciphertext);
+        } catch {
+          throw new HandshakeAbortedError('Noise message 2 failed authentication');
+        }
+        finished = fallback;
+        credentialMismatch = true;
       }
       // The payload is an empty object; anything else means we are not talking to
       // what we think we are.
       parseJson(plaintext.toString('utf8'), 'Noise message 2 payload');
       return {
-        transport: new NoiseTransport(session),
-        session,
+        transport: new NoiseTransport(finished),
+        session: finished,
         clientId,
         suite,
-        psk: resolved,
-        handshakeHash: session.handshakeHash,
+        psk: credentialMismatch ? SENTINEL_RESOLVED : resolved,
+        handshakeHash: finished.handshakeHash,
         prologue,
+        ...(credentialMismatch ? { credentialMismatch: true } : {}),
       };
     },
   };
