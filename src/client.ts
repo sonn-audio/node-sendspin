@@ -21,6 +21,9 @@ import {
   ClientStateMessage,
   ClientStatePayload,
   ClientStateVisualizer,
+  ClientStreamEndMessage,
+  ClientStreamStartMessage,
+  ClientStreamStartSource,
   ClientTimeMessage,
   ClientTimePayload,
   ClientStateType,
@@ -53,6 +56,7 @@ import {
   StreamStartPayload,
   SourceClientCommand,
   SourceCommandPayload,
+  SourceSignalType,
   SourceStatePayload,
   SupportedAudioFormat,
   STREAM_CLEAR_ROLE_FAMILIES,
@@ -276,6 +280,9 @@ export class SendspinClient {
   private readonly visualizerSupport?: ClientHelloVisualizerSupport;
   private visualizerState?: ClientStateVisualizer;
   private visualizerStreamActive = false;
+  /** The source object rc1 `client/state` carries while the source role is active. */
+  private sourceState: SourceStatePayload = { signal: SourceSignalType.ABSENT };
+  private sourceStreamActive = false;
   private readonly sourceSupport?: ClientHelloSourceSupport;
 
   private ws?: WebSocket;
@@ -621,6 +628,8 @@ export class SendspinClient {
   /** Report availability: `false` while something else uses the output (an HDMI input, local playback). */
   async sendAvailable(available: boolean): Promise<void> {
     if (!this.isConnected) throw new Error('Client is not connected');
+    // A source going unavailable closes its stream first (roles/source/v1.md).
+    if (!available) await this.sendClientStreamEnd();
     this.available = available;
     if (this.legacyWire) {
       await this.sendLegacyPlayerState({
@@ -650,6 +659,7 @@ export class SendspinClient {
     const payload: ClientStatePayload = { available: this.available };
     if (this.isRoleActive('player')) payload.player = this.fullPlayerState();
     if (this.isRoleActive('artwork')) payload.artwork = { channels: this.artworkChannels.map((c) => ({ ...c })) };
+    if (this.isRoleActive('source')) payload.source = { ...this.sourceState };
     // Only visualizer@v1 has the object; the draft wire is configured in its hello.
     if (this.activeRoles.includes(Roles.VISUALIZER)) {
       payload.visualizer = this.visualizerState ?? { types: [], rate_max: 30 };
@@ -686,15 +696,64 @@ export class SendspinClient {
     await this.sendMessage(message);
   }
 
+  /**
+   * Report source state.
+   *
+   * On an rc1 connection the source object is `{signal, level?}` (the old `state`
+   * is dropped), held and carried in every `client/state` while the source role
+   * is active, with `available`; the server may take a change of `signal` as its
+   * cue to send `start` or `stop`. A pre-rc1 server gets the object as given.
+   */
   async sendSourceState(state: SourceStatePayload): Promise<void> {
     if (!this.isConnected) throw new Error('Client is not connected');
-    const message: ClientStateMessage = {
-      type: 'client/state',
-      payload: {
-        source: state,
-      },
+    if (this.legacyWire) {
+      const message: ClientStateMessage = {
+        type: 'client/state',
+        payload: {
+          source: state,
+        },
+      };
+      await this.sendMessage(message);
+      return;
+    }
+    this.sourceState = {
+      signal: state.signal ?? this.sourceState.signal,
+      ...(state.level !== undefined ? { level: state.level } : {}),
+    };
+    if (!this.initialStateSent) return;
+    await this.sendFullState();
+  }
+
+  /**
+   * Open the source stream: announce the format of the source audio about to be
+   * sent with {@link sendSourceAudioChunk}. Send it after the server's source
+   * `start` command (rc1 roles/source/v1.md). `client-stream/start` since rc1
+   * (#163); a pre-rc1 server gets `client_stream/start`.
+   */
+  async sendClientStreamStart(source: ClientStreamStartSource): Promise<void> {
+    if (!this.isConnected) throw new Error('Client is not connected');
+    const message: ClientStreamStartMessage = {
+      type: this.legacyWire ? 'client_stream/start' : 'client-stream/start',
+      payload: { source },
     };
     await this.sendMessage(message);
+    this.sourceStreamActive = true;
+  }
+
+  /** Close the source stream (`client-stream/end`; `client_stream/end` to a pre-rc1 server). */
+  async sendClientStreamEnd(): Promise<void> {
+    if (!this.isConnected || !this.sourceStreamActive) return;
+    this.sourceStreamActive = false;
+    const message: ClientStreamEndMessage = {
+      type: this.legacyWire ? 'client_stream/end' : 'client-stream/end',
+      payload: {},
+    };
+    await this.sendMessage(message);
+  }
+
+  /** Whether a source stream is open (between client-stream start and end). */
+  get isSourceStreamActive(): boolean {
+    return this.sourceStreamActive;
   }
 
   async sendGroupCommand(command: MediaCommand, opts: { volume?: number; mute?: boolean } = {}): Promise<void> {
@@ -1304,6 +1363,10 @@ export class SendspinClient {
     this.activities = activities;
     this.activeRoles = roles;
     this.endRemovedRoleStreams(previous, roles);
+    // A removed source role stops sending and closes its stream (rc1 messaging.md).
+    if (this.sourceStreamActive && !roles.some((role) => roleFamily(role) === 'source')) {
+      await this.sendClientStreamEnd().catch(() => {});
+    }
 
     if (!this.activated) {
       this.activated = true;
@@ -1609,6 +1672,7 @@ export class SendspinClient {
     this.currentAudioFormat = undefined;
     this.currentPlayer = undefined;
     this.visualizerStreamActive = false;
+    this.sourceStreamActive = false;
     this.artworkStreamActive = false;
     this.artworkPending.clear();
     this.artworkInFlight = null;
