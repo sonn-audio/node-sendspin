@@ -65,6 +65,7 @@ import {
   TrustLevel,
   UnpairedAccess,
   VisualizerSpectrumConfig,
+  isUndefinedField,
 } from '../types.js';
 import { serverNowUs } from './clock.js';
 import { unnameableMediaCommands } from './peer-compat.js';
@@ -121,6 +122,26 @@ const DEFAULT_SERVER_INFO: SendspinServerInfo = { serverId: 'server', name: 'Sen
 
 const clampU16 = (v: number): number => Math.max(0, Math.min(65535, Math.round(v)));
 const clampU8 = (v: number): number => Math.max(0, Math.min(255, Math.round(v)));
+
+/** Metadata keys only a legacy peer reads there; rc1 carries them in the controller object (#81). */
+const METADATA_LEGACY_ONLY_KEYS = ['repeat', 'shuffle'];
+
+/**
+ * Fold a partial role-state update into the full state kept for an rc1 peer.
+ *
+ * `undefined` (and the {@link UNDEFINED_FIELD} marker) leaves a field as it was,
+ * `null` clears it, anything else replaces it. Keys in `skip` are never kept.
+ */
+function mergeRoleState(state: Record<string, unknown>, update: object, skip: readonly string[]): void {
+  for (const [key, value] of Object.entries(update)) {
+    if (skip.includes(key) || value === undefined || isUndefinedField(value)) continue;
+    if (value === null) {
+      delete state[key];
+    } else {
+      state[key] = structuredClone(value);
+    }
+  }
+}
 
 export type SendspinConnectionMeta = {
   zoneId?: number;
@@ -359,6 +380,10 @@ export class SendspinSession {
     bitDepth: 16,
   };
   private lastGoodbyeReason: GoodbyeReason | null = null;
+  /** Full metadata@v1 state as last sent to an rc1 peer (see {@link sendMetadata}). */
+  private readonly metadataState: Record<string, unknown> = {};
+  /** Full color@v1 state as last sent to an rc1 peer (see {@link sendColor}). */
+  private readonly colorState: Record<string, unknown> = {};
 
   private readonly maxBufferedSend = 1024 * 512; // ~512KB backpressure guard
   // Bumped on stream/clear and stream/end so an audio frame deferred under
@@ -1530,6 +1555,24 @@ export class SendspinSession {
     this.sendJson(message as any);
   }
 
+  /**
+   * Push metadata@v1 state via `server/state`.
+   *
+   * Callers may pass a partial update: a field that is `undefined` (or absent) is
+   * left as it was, `null` clears it. What goes on the wire depends on the peer.
+   *
+   * A legacy (pre-rc1) peer merges each message into what it already has, so it
+   * gets the caller's object as given, `null` leaves and `repeat`/`shuffle`
+   * included, exactly as before.
+   *
+   * An rc1 peer replaces its whole metadata object with every message (#175):
+   * "Every message MUST carry the full state of each role object it includes",
+   * and omitting a field clears it. A progress-only update would therefore wipe
+   * the title, artist and album on every pause or seek. So the session keeps the
+   * merged state and sends all of it each time, with no `null` (the rc1 fields
+   * are not nullable) and no `repeat`/`shuffle`, which moved to the controller
+   * object (#81) and are not metadata fields any more.
+   */
   sendMetadata(metadata: {
     title?: string | null;
     artist?: string | null;
@@ -1548,16 +1591,29 @@ export class SendspinSession {
   }): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.METADATA)) return;
-    const message: ServerStateMessage = {
-      type: 'server/state',
-      payload: {
-        metadata: {
-          timestamp: serverNowUs(),
-          ...metadata,
+    if (this.legacyWire) {
+      const message: ServerStateMessage = {
+        type: 'server/state',
+        payload: {
+          metadata: {
+            timestamp: serverNowUs(),
+            ...metadata,
+          },
         },
-      },
-    };
-    this.sendJson(message);
+      };
+      this.sendJson(message);
+      return;
+    }
+    mergeRoleState(this.metadataState, metadata, METADATA_LEGACY_ONLY_KEYS);
+    this.sendJson({
+      type: 'server/state',
+      payload: { metadata: { timestamp: serverNowUs(), ...this.metadataState } },
+    });
+  }
+
+  /** The metadata the session last sent an rc1 peer, merged across partial updates. */
+  getMetadataState(): Record<string, unknown> {
+    return structuredClone(this.metadataState);
   }
 
   sendControllerState(controller: ControllerStatePayload): void {
@@ -1603,20 +1659,33 @@ export class SendspinSession {
    * tuple, `null` to clear it, or omitted to leave it unchanged. The caller
    * owns diffing and the spec's WCAG contrast invariants; `timestamp` is
    * filled with the current server clock when omitted.
+   *
+   * As with {@link sendMetadata}, a legacy peer gets the update as given and an
+   * rc1 peer the merged full palette with cleared fields left out (#175), so an
+   * all-null clear reaches it as a bare `{timestamp}`.
    */
   sendColor(color: Omit<SessionUpdateColor, 'timestamp'> & { timestamp?: number }): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.COLOR)) return;
-    const message: ServerStateMessage = {
-      type: 'server/state',
-      payload: {
-        color: {
-          timestamp: serverNowUs(),
-          ...color,
+    if (this.legacyWire) {
+      const message: ServerStateMessage = {
+        type: 'server/state',
+        payload: {
+          color: {
+            timestamp: serverNowUs(),
+            ...color,
+          },
         },
-      },
-    };
-    this.sendJson(message);
+      };
+      this.sendJson(message);
+      return;
+    }
+    const { timestamp, ...fields } = color;
+    mergeRoleState(this.colorState, fields, []);
+    this.sendJson({
+      type: 'server/state',
+      payload: { color: { timestamp: timestamp ?? serverNowUs(), ...this.colorState } },
+    });
   }
 
   /**
