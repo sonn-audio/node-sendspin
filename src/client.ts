@@ -24,6 +24,7 @@ import {
   GroupUpdateServerMessage,
   GroupUpdateServerPayload,
   MediaCommand,
+  PlayerCommand,
   PlayerStatePayload,
   RoleName,
   Roles,
@@ -47,6 +48,7 @@ import {
   SourceClientCommand,
   SourceCommandPayload,
   SourceStatePayload,
+  SupportedAudioFormat,
   STREAM_CLEAR_ROLE_FAMILIES,
   STREAM_END_ROLE_FAMILIES,
 } from './types.js';
@@ -89,6 +91,11 @@ export type DisconnectCallback = () => void;
 export type ServerCommandCallback = (payload: ServerCommandPayload) => void;
 export type SourceCommandCallback = (payload: SourceCommandPayload) => void;
 
+/** Round and clamp a reported duration to 0..max ms. */
+function clampMs(value: number, max: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(max, Math.round(value))) : 0;
+}
+
 export class PCMFormat {
   constructor(
     public readonly sampleRate: number,
@@ -119,7 +126,27 @@ export interface SendspinClientOptions {
   artworkSupport?: ClientHelloArtworkSupport;
   visualizerSupport?: ClientHelloVisualizerSupport;
   sourceSupport?: ClientHelloSourceSupport;
+  /** @deprecated Pre-rc1 name of {@link outputDelayMs}; used when that is unset. */
   staticDelayMs?: number;
+  /**
+   * The delay after the audio port (an amplifier, active speakers), 0-5000 ms.
+   * Persist it across restarts and pass it back here: the server may change it
+   * with `set_output_delay`, which {@link SendspinClient.addOutputDelayListener} reports.
+   */
+  outputDelayMs?: number;
+  /** Startup lead time reported in `client/state` (rc1), in ms. Default 250, as aiosendspin. */
+  requiredLeadTimeMs?: number;
+  /** Minimum ongoing buffer reported in `client/state` (rc1), in ms, 0-5000. Default 250. */
+  minBufferMs?: number;
+  /**
+   * Player commands to offer in `client/state` (rc1, #177), merged with
+   * `playerSupport.supported_commands` (`set_static_delay` there is offered as
+   * `set_output_delay`). Leave `set_output_delay` out to keep the server from
+   * changing the output delay.
+   */
+  stateSupportedCommands?: PlayerCommand[];
+  /** The format the player prefers, one of `playerSupport.supported_formats` (rc1 `client/state`). */
+  preferredFormat?: SupportedAudioFormat;
   initialVolume?: number;
   initialMuted?: boolean;
   /** Speak the encrypted path. Omit for a transition-mode (unencrypted) connection. */
@@ -202,9 +229,19 @@ export class SendspinClient {
   private streamActive = false;
   private currentAudioFormat?: AudioFormat;
   private currentPlayer?: StreamStartPayload['player'];
-  private staticDelayUs = 0;
+  private outputDelayUs = 0;
   private initialVolume: number;
   private initialMuted: boolean;
+  /** The player state this client reports; rc1 sends all of it every time (#175). */
+  private playerState: { volume: number; muted: boolean };
+  private requiredLeadTimeMs: number;
+  private minBufferMs: number;
+  private stateSupportedCommands: PlayerCommand[];
+  private preferredFormat?: SupportedAudioFormat;
+  /** Whether this client is available for playback (`client/state.available`). */
+  private available = true;
+  /** The player commands of the latest `client/state` sent; a server may send only these (rc1). */
+  private reportedPlayerCommands: PlayerCommand[] = [];
 
   private readerClosed = false;
   private timeSyncTimer: NodeJS.Timeout | null = null;
@@ -219,6 +256,7 @@ export class SendspinClient {
   private disconnectCallbacks = new Set<DisconnectCallback>();
   private serverCommandCallbacks = new Set<ServerCommandCallback>();
   private sourceCommandCallbacks = new Set<SourceCommandCallback>();
+  private outputDelayCallbacks = new Set<(outputDelayMs: number) => void>();
 
   constructor(clientId: string, clientName: string, roles: Roles[], options: SendspinClientOptions = {}) {
     if (roles.includes(Roles.PLAYER) && !options.playerSupport) {
@@ -241,8 +279,17 @@ export class SendspinClient {
     this.sourceSupport = options.sourceSupport;
     this.initialVolume = options.initialVolume ?? 100;
     this.initialMuted = options.initialMuted ?? false;
+    this.playerState = { volume: this.initialVolume, muted: this.initialMuted };
+    this.requiredLeadTimeMs = clampMs(options.requiredLeadTimeMs ?? 250, 30000);
+    this.minBufferMs = clampMs(options.minBufferMs ?? 250, 5000);
+    // DEPRECATED(spec-pr-177): commands declared on the hello object are offered in client/state.
+    const commands = [...(options.playerSupport?.supported_commands ?? []), ...(options.stateSupportedCommands ?? [])].map(
+      (command) => (command === PlayerCommand.SET_STATIC_DELAY ? PlayerCommand.SET_OUTPUT_DELAY : command),
+    );
+    this.stateSupportedCommands = [...new Set(commands)];
+    this.preferredFormat = options.preferredFormat;
     this.encryption = options.encryption;
-    this.setStaticDelayMs(options.staticDelayMs ?? 0);
+    this.setOutputDelayMs(options.outputDelayMs ?? options.staticDelayMs ?? 0);
   }
 
   get info(): ServerInfo | undefined {
@@ -253,13 +300,44 @@ export class SendspinClient {
     return this.connected && !!this.ws && this.ws.readyState === WebSocket.OPEN;
   }
 
+  /** @deprecated Pre-rc1 name of {@link outputDelayMs}. */
   get staticDelayMs(): number {
-    return this.staticDelayUs / 1000;
+    return this.outputDelayMs;
   }
 
+  /** @deprecated Pre-rc1 name of {@link setOutputDelayMs}. */
   setStaticDelayMs(delayMs: number): void {
-    const delayUs = Math.round(delayMs * 1000);
-    this.staticDelayUs = delayUs;
+    this.setOutputDelayMs(delayMs);
+  }
+
+  /** The output delay, in ms: delay after the audio port that playback is moved earlier by. */
+  get outputDelayMs(): number {
+    return this.outputDelayUs / 1000;
+  }
+
+  /**
+   * Set the output delay, clamped to 0-5000 ms as the spec requires. Takes effect
+   * for scheduling at once; report it with {@link sendPlayerState} (a server's
+   * `set_output_delay` is applied and reported by the client itself).
+   */
+  setOutputDelayMs(delayMs: number): void {
+    const clamped = Number.isFinite(delayMs) ? Math.max(0, Math.min(5000, delayMs)) : 0;
+    const delayUs = Math.round(clamped * 1000);
+    if (delayUs === this.outputDelayUs) return;
+    this.outputDelayUs = delayUs;
+    for (const cb of [...this.outputDelayCallbacks]) {
+      try {
+        cb(this.outputDelayMs);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** Called whenever the output delay changes, including by a server's `set_output_delay`; persist it. */
+  addOutputDelayListener(callback: (outputDelayMs: number) => void): () => void {
+    this.outputDelayCallbacks.add(callback);
+    return () => this.outputDelayCallbacks.delete(callback);
   }
 
   async connect(url: string, { timeoutMs = 10000 }: { timeoutMs?: number } = {}): Promise<void> {
@@ -386,25 +464,97 @@ export class SendspinClient {
   /**
    * The first `client/state` after activation.
    *
-   * A player reports its state; a client without an active player still reports
-   * its availability on an rc1 connection, as long as anything was activated. A
-   * pre-rc1 connection gets what it always got.
+   * On an rc1 connection it carries every active role's full object (just
+   * `available` when no role has one), and goes out once anything was activated.
+   * A pre-rc1 connection gets what it always got: the player's volume and mute
+   * with both availability spellings.
    */
   private async sendInitialState(): Promise<void> {
-    if (this.isRoleActive('player')) {
-      await this.sendPlayerState({
-        state: ClientStateType.SYNCHRONIZED,
-        volume: this.initialVolume,
-        muted: this.initialMuted,
-      });
-    } else if (!this.legacyWire && this.activeRoles.length) {
-      await this.sendMessage({ type: 'client/state', payload: { available: true } });
+    if (this.legacyWire) {
+      if (this.isRoleActive('player')) {
+        await this.sendLegacyPlayerState({
+          state: ClientStateType.SYNCHRONIZED,
+          volume: this.playerState.volume,
+          muted: this.playerState.muted,
+        });
+      }
+    } else if (this.activeRoles.length) {
+      await this.sendFullState();
     }
     this.initialStateSent = true;
   }
 
+  /**
+   * Report player state.
+   *
+   * The fields given are merged into what this client reports: `volume`, `muted`,
+   * `output_delay_ms` (or the old `static_delay_ms`), `required_lead_time_ms`,
+   * `min_buffer_ms`, `supported_commands`, `format`, and the old `state` enum as
+   * availability. An rc1 server then gets the full player object, as #175
+   * requires of every message; a pre-rc1 one gets the fields given, as before.
+   */
   async sendPlayerState(state: PlayerStatePayload): Promise<void> {
     if (!this.isConnected) throw new Error('Client is not connected');
+    if (state.volume !== undefined) this.playerState.volume = state.volume;
+    if (state.muted !== undefined) this.playerState.muted = state.muted;
+    const delay = state.output_delay_ms ?? state.static_delay_ms;
+    if (delay !== undefined) this.setOutputDelayMs(delay);
+    if (state.required_lead_time_ms !== undefined) this.requiredLeadTimeMs = clampMs(state.required_lead_time_ms, 30000);
+    if (state.min_buffer_ms !== undefined) this.minBufferMs = clampMs(state.min_buffer_ms, 5000);
+    if (state.supported_commands !== undefined) this.stateSupportedCommands = [...new Set(state.supported_commands)];
+    if (state.format !== undefined) this.preferredFormat = state.format;
+    if (state.state !== undefined) this.available = state.state !== ClientStateType.EXTERNAL_SOURCE;
+    if (this.legacyWire) {
+      await this.sendLegacyPlayerState(state);
+      return;
+    }
+    // Held until the initial state, which then carries it.
+    if (!this.initialStateSent) return;
+    await this.sendFullState();
+  }
+
+  /** Report availability: `false` while something else uses the output (an HDMI input, local playback). */
+  async sendAvailable(available: boolean): Promise<void> {
+    if (!this.isConnected) throw new Error('Client is not connected');
+    this.available = available;
+    if (this.legacyWire) {
+      await this.sendLegacyPlayerState({
+        state: available ? ClientStateType.SYNCHRONIZED : ClientStateType.EXTERNAL_SOURCE,
+      });
+      return;
+    }
+    if (!this.initialStateSent) return;
+    await this.sendFullState();
+  }
+
+  /** The rc1 player object: every field, every time. */
+  private fullPlayerState(): PlayerStatePayload {
+    return {
+      volume: this.playerState.volume,
+      muted: this.playerState.muted,
+      output_delay_ms: Math.round(this.outputDelayUs / 1000),
+      required_lead_time_ms: Math.round(this.requiredLeadTimeMs),
+      min_buffer_ms: Math.round(this.minBufferMs),
+      supported_commands: [...this.stateSupportedCommands],
+      ...(this.preferredFormat ? { format: this.preferredFormat } : {}),
+    };
+  }
+
+  /** An rc1 `client/state`: availability and the full object of each active role that has one. */
+  private buildFullState(): ClientStatePayload {
+    const payload: ClientStatePayload = { available: this.available };
+    if (this.isRoleActive('player')) payload.player = this.fullPlayerState();
+    return payload;
+  }
+
+  private async sendFullState(): Promise<void> {
+    const payload = this.buildFullState();
+    await this.sendMessage({ type: 'client/state', payload });
+    if (payload.player) this.reportedPlayerCommands = payload.player.supported_commands ?? [];
+  }
+
+  /** A pre-rc1 `client/state`, exactly as this client always sent it. */
+  private async sendLegacyPlayerState(state: PlayerStatePayload): Promise<void> {
     const { state: clientState, ...playerState } = state as PlayerStatePayload & { state?: ClientStateType };
     /*
      * Report availability in both spellings while the transition lasts.
@@ -545,14 +695,14 @@ export class SendspinClient {
   computePlayTime(serverTimestampUs: number): number {
     if (this.timeFilter.isSynchronized) {
       const clientTime = this.timeFilter.computeClientTime(serverTimestampUs);
-      return clientTime - this.staticDelayUs;
+      return clientTime - this.outputDelayUs;
     }
-    return this.nowUs() + 500_000 - this.staticDelayUs;
+    return this.nowUs() + 500_000 - this.outputDelayUs;
   }
 
   /** The inverse of computePlayTime: add the static delay back before converting to server time. */
   computeServerTime(clientTimestampUs: number): number {
-    const adjusted = clientTimestampUs + this.staticDelayUs;
+    const adjusted = clientTimestampUs + this.outputDelayUs;
     return this.timeFilter.computeServerTime(adjusted);
   }
 
@@ -872,7 +1022,7 @@ export class SendspinClient {
         this.handleServerState((message as ServerStateMessage).payload);
         break;
       case 'server/command':
-        this.handleServerCommand((message as ServerCommandMessage).payload);
+        await this.handleServerCommand((message as ServerCommandMessage).payload);
         break;
       default:
         break;
@@ -1052,7 +1202,37 @@ export class SendspinClient {
     }
   }
 
-  private handleServerCommand(payload: ServerCommandPayload): void {
+  private async handleServerCommand(payload: ServerCommandPayload): Promise<void> {
+    if (payload.player) {
+      /*
+       * A player command must be one we offered: in the latest `client/state` on an
+       * rc1 connection (#177), in the hello on a pre-rc1 one. Anything else is
+       * ignored, as the spec has clients do.
+       */
+      const offered: string[] = this.legacyWire
+        ? (this.playerSupport?.supported_commands ?? [])
+        : this.reportedPlayerCommands;
+      if (!offered.includes(payload.player.command)) {
+        const { player: _ignored, ...rest } = payload;
+        if (!rest.source) return;
+        payload = rest;
+      }
+    }
+    const player = payload.player;
+    if (player && (player.command === PlayerCommand.SET_OUTPUT_DELAY || player.command === PlayerCommand.SET_STATIC_DELAY)) {
+      // DEPRECATED(spec-pr-164): a pre-rc1 server says `set_static_delay` / `static_delay_ms`.
+      const delay = player.output_delay_ms ?? player.static_delay_ms;
+      if (typeof delay === 'number') {
+        this.setOutputDelayMs(delay);
+        // A field changed through a command is reported back like any other change.
+        const reported = this.legacyWire
+          ? this.sendLegacyPlayerState({ static_delay_ms: Math.round(this.outputDelayUs / 1000) })
+          : this.initialStateSent
+            ? this.sendFullState()
+            : Promise.resolve();
+        await reported.catch(() => {});
+      }
+    }
     for (const cb of [...this.serverCommandCallbacks]) {
       try {
         cb(payload);
