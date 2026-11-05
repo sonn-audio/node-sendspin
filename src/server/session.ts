@@ -37,6 +37,7 @@ import {
   MediaCommand,
   PlaybackStateType,
   PlayerCommand,
+  PlayerStatePayload,
   RepeatMode,
   RoleName,
   Roles,
@@ -122,6 +123,7 @@ const DEFAULT_SERVER_INFO: SendspinServerInfo = { serverId: 'server', name: 'Sen
 
 const clampU16 = (v: number): number => Math.max(0, Math.min(65535, Math.round(v)));
 const clampU8 = (v: number): number => Math.max(0, Math.min(255, Math.round(v)));
+const clampInt = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, Math.round(v)));
 
 /** Metadata keys only a legacy peer reads there; rc1 carries them in the controller object (#81). */
 const METADATA_LEGACY_ONLY_KEYS = ['repeat', 'shuffle'];
@@ -190,6 +192,8 @@ export interface SendspinPlayerStateUpdate {
    * only on the one that happened to follow a full state report.
    */
   staticDelayMs?: number;
+  /** The same value as {@link staticDelayMs}, under its 1.0.0-rc1 name (`output_delay_ms`, #164). */
+  outputDelayMs?: number;
   requiredLeadTimeMs?: number;
   minBufferMs?: number;
 }
@@ -483,11 +487,13 @@ export class SendspinSession {
    */
   getPlayerTiming(): {
     staticDelayMs: number | undefined;
+    outputDelayMs: number | undefined;
     requiredLeadTimeMs: number | undefined;
     minBufferMs: number | undefined;
   } {
     return {
       staticDelayMs: this.staticDelayMs,
+      outputDelayMs: this.staticDelayMs,
       requiredLeadTimeMs: this.requiredLeadTimeMs,
       minBufferMs: this.minBufferMs,
     };
@@ -1100,15 +1106,7 @@ export class SendspinSession {
      * delay". They were dropped entirely before this: a server had no way to learn a value the spec
      * requires it to account for, and the one thing that made it visible was audio arriving early.
      */
-    if (typeof payload.player?.static_delay_ms === 'number') {
-      this.staticDelayMs = payload.player.static_delay_ms;
-    }
-    if (typeof payload.player?.required_lead_time_ms === 'number') {
-      this.requiredLeadTimeMs = payload.player.required_lead_time_ms;
-    }
-    if (typeof payload.player?.min_buffer_ms === 'number') {
-      this.minBufferMs = payload.player.min_buffer_ms;
-    }
+    this.readPlayerTiming(payload.player);
     const update: SendspinPlayerStateUpdate = {
       clientId: this.clientId,
       roles,
@@ -1117,6 +1115,7 @@ export class SendspinSession {
       volume: payload.player?.volume,
       muted: payload.player?.muted,
       staticDelayMs: this.staticDelayMs,
+      outputDelayMs: this.staticDelayMs,
       requiredLeadTimeMs: this.requiredLeadTimeMs,
       minBufferMs: this.minBufferMs,
     };
@@ -1142,6 +1141,39 @@ export class SendspinSession {
     } else if (payload.source) {
       this.sourceState = payload.source.state ?? null;
       this.sourceSignal = payload.source.signal ?? null;
+    }
+  }
+
+  /**
+   * Remember the timing fields rather than passing this message's copy through.
+   *
+   * A legacy player may omit them from later updates when unchanged, so reading
+   * them off each message alone would report "no delay" after a volume change.
+   *
+   * The delay is `output_delay_ms` since 1.0.0-rc1 (#164); `static_delay_ms` is
+   * its old name and still read, the new key winning when both are present. It
+   * is clamped to the spec's 0-5000 (#176), and the lead and buffer hints to
+   * 0-30000 as aiosendspin does, so a wild value cannot push the send-ahead out.
+   */
+  private readPlayerTiming(player: PlayerStatePayload | undefined): void {
+    if (!player || typeof player !== 'object') return;
+    const delay =
+      typeof player.output_delay_ms === 'number'
+        ? player.output_delay_ms
+        : typeof player.static_delay_ms === 'number'
+          ? player.static_delay_ms
+          : undefined;
+    if (typeof player.output_delay_ms !== 'number' && typeof player.static_delay_ms === 'number' && !this.legacyWire) {
+      this.flagNoncompliance('client/state player used static_delay_ms, renamed output_delay_ms');
+    }
+    if (delay !== undefined && Number.isFinite(delay)) {
+      this.staticDelayMs = clampInt(delay, 0, 5000);
+    }
+    if (typeof player.required_lead_time_ms === 'number' && Number.isFinite(player.required_lead_time_ms)) {
+      this.requiredLeadTimeMs = clampInt(player.required_lead_time_ms, 0, 30000);
+    }
+    if (typeof player.min_buffer_ms === 'number' && Number.isFinite(player.min_buffer_ms)) {
+      this.minBufferMs = clampInt(player.min_buffer_ms, 0, 30000);
     }
   }
 

@@ -100,7 +100,10 @@ export enum AudioCodec {
 export enum PlayerCommand {
   VOLUME = 'volume',
   MUTE = 'mute',
+  /** @deprecated Pre-rc1 name of {@link SET_OUTPUT_DELAY}; still accepted from callers and sent to legacy peers. */
   SET_STATIC_DELAY = 'set_static_delay',
+  /** Set the player's output delay (1.0.0-rc1, #164); carries `output_delay_ms`. */
+  SET_OUTPUT_DELAY = 'set_output_delay',
 }
 
 export enum MediaCommand {
@@ -467,8 +470,18 @@ export interface PlayerStatePayload {
    * `static_delay_ms`.
    */
   min_buffer_ms?: number;
-  /** Subset of 'set_static_delay': which of these the client will accept from the server. */
+  /**
+   * Output delay in milliseconds (0-5000), 1.0.0-rc1's name for {@link static_delay_ms} (#164).
+   * Required in every rc1 player object. The server reads it in preference to the old key.
+   */
+  output_delay_ms?: number;
+  /**
+   * Which player commands the server may send (#177: moved here from the hello). rc1 lists
+   * 'volume', 'mute' and 'set_output_delay'; an empty list means none.
+   */
   supported_commands?: PlayerCommand[];
+  /** The format the player currently prefers, one of its `supported_formats` (1.0.0-rc1, #195). */
+  format?: SupportedAudioFormat;
 }
 
 export interface SourceStatePayload {
@@ -711,6 +724,8 @@ export interface PlayerCommandPayload {
   mute?: boolean;
   /** Static playback delay in milliseconds (0-5000), only valid when command is `set_static_delay`. */
   static_delay_ms?: number;
+  /** Output delay in milliseconds (0-5000), only valid when command is `set_output_delay`. */
+  output_delay_ms?: number;
 }
 
 export interface ServerCommandPayload {
