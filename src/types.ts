@@ -610,6 +610,25 @@ export interface ServerHelloMessage {
   payload: ServerHelloPayload;
 }
 
+/** An activity a server declares in `server/activate`. */
+export type Activity = 'playback' | 'pairing';
+
+/**
+ * `server/activate` (1.0.0-rc1): the server's current purpose on an encrypted
+ * connection. `active_roles` is required on the first one and persists across
+ * later ones that omit it.
+ */
+export interface ServerActivatePayload {
+  activities: Array<Activity | string>;
+  active_roles?: RoleName[];
+  pairing?: { method: string; format?: string };
+}
+
+export interface ServerActivateMessage {
+  type: 'server/activate';
+  payload: ServerActivatePayload;
+}
+
 export interface ServerTimePayload {
   client_transmitted: number;
   server_received: number;
@@ -777,6 +796,7 @@ export type ClientOutboundMessage =
 
 export type ServerInboundMessage =
   | ServerHelloMessage
+  | ServerActivateMessage
   | ServerTimeMessage
   | ServerStateMessage
   | GroupUpdateServerMessage

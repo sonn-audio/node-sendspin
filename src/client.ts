@@ -20,12 +20,15 @@ import {
   ClientTimePayload,
   ClientStateType,
   ControllerCommandPayload,
+  GoodbyeReason,
   GroupUpdateServerMessage,
   GroupUpdateServerPayload,
   MediaCommand,
   PlayerStatePayload,
   RoleName,
   Roles,
+  ServerActivateMessage,
+  ServerActivatePayload,
   ServerCommandMessage,
   ServerCommandPayload,
   ServerHelloMessage,
@@ -45,6 +48,7 @@ import {
   SourceCommandPayload,
   SourceStatePayload,
   STREAM_CLEAR_ROLE_FAMILIES,
+  STREAM_END_ROLE_FAMILIES,
 } from './types.js';
 import {
   BINARY_HEADER_SIZE,
@@ -185,6 +189,15 @@ export class SendspinClient {
    * under encryption, decided by the handshake (see {@link serverPredatesRc1}).
    */
   private legacyWire = true;
+  /** Roles the server activated: `active_roles` of `server/activate`, or of the legacy `server/hello`. */
+  private activeRoles: string[] = [];
+  /** Activities of the latest `server/activate`; empty before one, and on a legacy connection. */
+  private activities: string[] = [];
+  /** The first activation arrived, so role messages may go out. */
+  private activated = false;
+  private activationResolve?: () => void;
+  /** The initial `client/state` went out, so later activations re-send it in full. */
+  private initialStateSent = false;
   private timeFilter = new SendspinTimeFilter();
   private streamActive = false;
   private currentAudioFormat?: AudioFormat;
@@ -296,21 +309,60 @@ export class SendspinClient {
       }
       await this.waitForServerHello(timeoutMs);
       await this.sendClientHello();
+      /*
+       * Nothing else may go out before the first `server/activate` (rc1
+       * messaging.md "Communication"); it also says which roles we got. A
+       * pre-rc1 server may never send one when it activated nothing, so it gets
+       * a short wait and then everything we offered, as before.
+       */
+      const activated = await this.waitForActivation(this.legacyWire ? Math.min(timeoutMs, 2000) : timeoutMs);
+      if (!activated) {
+        if (!this.legacyWire) {
+          await this.disconnect();
+          throw new Error('Timed out waiting for server/activate');
+        }
+        this.activeRoles = [...this.roles];
+        this.activated = true;
+      }
+      if (!this.isConnected) throw new Error('Connection closed before activation');
     } else {
       await this.sendClientHello();
       await this.waitForServerHello(timeoutMs);
+      this.activated = true;
     }
 
-    if (this.roles.includes(Roles.PLAYER)) {
-      await this.sendPlayerState({
-        state: ClientStateType.SYNCHRONIZED,
-        volume: this.initialVolume,
-        muted: this.initialMuted,
-      });
-    }
+    await this.sendInitialState();
 
     await this.sendTimeMessage();
     this.scheduleTimeSync();
+  }
+
+  /**
+   * Say goodbye and close. `reason` tells the server whether to come back:
+   * `another_server`, `shutdown` and `user_request` say not to, `restart` to
+   * expect us again.
+   */
+  async goodbye(reason: GoodbyeReason): Promise<void> {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      const message: ClientGoodbyeMessage = { type: 'client/goodbye', payload: { reason } };
+      await this.sendMessage(message).catch(() => {});
+    }
+    await this.disconnect();
+  }
+
+  /** Roles the server activated on this connection (versioned ids). */
+  getActiveRoles(): string[] {
+    return [...this.activeRoles];
+  }
+
+  /** Activities the server declared in its latest `server/activate`. */
+  getActivities(): string[] {
+    return [...this.activities];
+  }
+
+  /** Whether the server activated any version of role `family` (`'player'`, `'artwork'`…). */
+  isRoleActive(family: string): boolean {
+    return this.activeRoles.some((role) => roleFamily(role) === family);
   }
 
   async disconnect(): Promise<void> {
@@ -329,6 +381,26 @@ export class SendspinClient {
       });
     }
     this.cleanup();
+  }
+
+  /**
+   * The first `client/state` after activation.
+   *
+   * A player reports its state; a client without an active player still reports
+   * its availability on an rc1 connection, as long as anything was activated. A
+   * pre-rc1 connection gets what it always got.
+   */
+  private async sendInitialState(): Promise<void> {
+    if (this.isRoleActive('player')) {
+      await this.sendPlayerState({
+        state: ClientStateType.SYNCHRONIZED,
+        volume: this.initialVolume,
+        muted: this.initialMuted,
+      });
+    } else if (!this.legacyWire && this.activeRoles.length) {
+      await this.sendMessage({ type: 'client/state', payload: { available: true } });
+    }
+    this.initialStateSent = true;
   }
 
   async sendPlayerState(state: PlayerStatePayload): Promise<void> {
@@ -591,6 +663,21 @@ export class SendspinClient {
     return this.pskCategory;
   }
 
+  /** Resolves true once the first `server/activate` has been applied, false on timeout. */
+  private async waitForActivation(timeoutMs: number): Promise<boolean> {
+    if (this.activated) return true;
+    return new Promise<boolean>((resolve) => {
+      const timeout = setTimeout(() => {
+        this.activationResolve = undefined;
+        resolve(false);
+      }, timeoutMs);
+      this.activationResolve = () => {
+        clearTimeout(timeout);
+        resolve(true);
+      };
+    });
+  }
+
   private async waitForServerHello(timeoutMs: number): Promise<void> {
     if (this.serverInfo) return;
     await new Promise<void>((resolve, reject) => {
@@ -680,6 +767,10 @@ export class SendspinClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('WebSocket is not connected');
     }
+    if (this.transport && !this.activated && message.type !== 'client/hello' && message.type !== 'client/goodbye') {
+      // rc1 messaging.md "Communication": nothing but the hello (or a goodbye) before activation.
+      throw new Error(`${message.type} cannot be sent before server/activate`);
+    }
     const data = JSON.stringify(message);
     if (this.transport) {
       for (const frame of this.transport.encodeText(data)) {
@@ -759,6 +850,9 @@ export class SendspinClient {
       case 'server/hello':
         this.handleServerHello((message as ServerHelloMessage).payload);
         break;
+      case 'server/activate':
+        await this.handleServerActivate((message as ServerActivateMessage).payload);
+        break;
       case 'server/time':
         this.handleServerTime((message as ServerTimeMessage).payload);
         break;
@@ -808,6 +902,59 @@ export class SendspinClient {
     }
   }
 
+  /**
+   * Apply a `server/activate` (rc1 messaging.md), or reject it.
+   *
+   * The activities must be a set the matched PSK allows: `['playback']` at most
+   * under a long-term PSK, `'playback'` and `'pairing'` under the Sentinel since
+   * this client always enables unpaired access; and roles only on a connection
+   * that could carry playback. An inadmissible one, or one naming an activity we
+   * do not know, ends the connection with `client/goodbye` `unauthorized`.
+   * `active_roles` persists when omitted. Streams of removed roles end here, and
+   * a later activation that adds roles re-sends the full state for them.
+   */
+  private async handleServerActivate(payload: ServerActivatePayload): Promise<void> {
+    if (!this.transport) return; // Only an encrypted connection is activated.
+    const activities = Array.isArray(payload?.activities) ? payload.activities.map(String) : [];
+    const allowed = this.pskCategory === PskCategory.LONG_TERM ? ['playback'] : ['playback', 'pairing'];
+    const playbackCapable = allowed.includes('playback');
+    const roles = Array.isArray(payload?.active_roles)
+      ? payload.active_roles.map(String)
+      : playbackCapable
+        ? this.activeRoles
+        : [];
+    if (activities.some((activity) => !allowed.includes(activity)) || (roles.length && !playbackCapable)) {
+      await this.goodbye(GoodbyeReason.UNAUTHORIZED);
+      return;
+    }
+    const previous = this.activeRoles;
+    this.activities = activities;
+    this.activeRoles = roles;
+    this.endRemovedRoleStreams(previous, roles);
+
+    if (!this.activated) {
+      this.activated = true;
+      this.activationResolve?.();
+      this.activationResolve = undefined;
+      return;
+    }
+    const added = roles.some((role) => !previous.includes(role));
+    if (added && this.initialStateSent) {
+      await this.sendInitialState().catch(() => {});
+    }
+  }
+
+  /** A `server/activate` removed roles: their streams end as if by `stream/end`. */
+  private endRemovedRoleStreams(previous: string[], next: string[]): void {
+    const removed = new Set(
+      previous.filter((role) => !next.includes(role)).map(roleFamily).filter((family) => STREAM_END_ROLE_FAMILIES.includes(family)),
+    );
+    if (!removed.size) return;
+    const families = [...removed].sort();
+    this.endStreams(families);
+    this.notifyStreamEnd(families);
+  }
+
   private handleServerHello(payload: ServerHelloPayload): void {
     /*
      * Under encryption the hello is only `{name}` — the id came from `server/init`
@@ -819,6 +966,10 @@ export class SendspinClient {
       name: payload.name,
       version: payload.version ?? 1,
     };
+    // Unencrypted, the legacy hello itself names the active roles.
+    if (!this.transport) {
+      this.activeRoles = Array.isArray(payload.active_roles) ? payload.active_roles.map(String) : [...this.roles];
+    }
     this.serverHelloResolve?.();
     this.serverHelloResolve = undefined;
   }
@@ -859,12 +1010,17 @@ export class SendspinClient {
 
   private handleStreamEnd(message: StreamEndMessage): void {
     const roles = message.payload.roles;
-    if (!roles || roles.some((role) => roleFamily(role) === 'player')) {
+    this.endStreams(roles?.map(roleFamily));
+    this.notifyStreamEnd(roles);
+  }
+
+  /** End the streams of `families` (every stream when undefined). */
+  private endStreams(families: string[] | undefined): void {
+    if (!families || families.includes('player')) {
       this.streamActive = false;
       this.currentPlayer = undefined;
       this.currentAudioFormat = undefined;
     }
-    this.notifyStreamEnd(roles);
   }
 
   private handleGroupUpdate(payload: GroupUpdateServerPayload): void {
@@ -1011,6 +1167,14 @@ export class SendspinClient {
     this.serverInfo = undefined;
     this.transport = null;
     this.legacyWire = true;
+    this.activeRoles = [];
+    this.activities = [];
+    this.activated = false;
+    // Wake a connect() still waiting for activation; it sees the closed socket.
+    const wake = this.activationResolve;
+    this.activationResolve = undefined;
+    wake?.();
+    this.initialStateSent = false;
     this.streamActive = false;
     this.currentAudioFormat = undefined;
     this.currentPlayer = undefined;
