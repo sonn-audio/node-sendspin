@@ -3,8 +3,8 @@
  *
  * Once Noise is up every application message travels as a **binary** WebSocket
  * frame holding one Noise transport message. The decrypted plaintext carries a
- * leading type byte: `0` for a JSON control body, `2`/`3` for the two halves of
- * the fragmentation scheme. Role binary messages keep their own first byte (the
+ * leading type byte: `0` for a JSON control body, `1` for a fragment of a message
+ * too large for one frame. Role binary messages keep their own first byte (the
  * `BinaryMessageType`), which is why they need no wrapping — the type byte the
  * caller already prefixed *is* the type byte.
  */
@@ -13,10 +13,21 @@ import { NoiseError, type NoiseSession } from './session.js';
 
 /** A JSON control body. */
 export const MSG_TYPE_JSON_BODY = 0;
-/** A fragment with more to follow. */
+/**
+ * A fragment (1.0.0-rc1, #172): `[1][flags][orig_type][data]` opens a message,
+ * `[1][flags][data]` continues it.
+ */
+export const MSG_TYPE_FRAGMENT = 1;
+export const FRAGMENT_FLAG_LAST = 0x01;
+export const FRAGMENT_FLAG_FIRST = 0x02;
+export const FRAGMENT_FLAGS_RESERVED = 0xfc;
+/** @deprecated Pre-rc1 (#172) fragment with more to follow; IDs 2-3 are reserved since. */
 export const MSG_TYPE_FRAGMENT_MORE = 2;
-/** The final fragment of a message. */
+/** @deprecated Pre-rc1 (#172) final fragment of a message. */
 export const MSG_TYPE_FRAGMENT_END = 3;
+
+/** Binary types owned by the transport, which no role message may start with. */
+const TRANSPORT_BINARY_TYPES = new Set([MSG_TYPE_FRAGMENT, MSG_TYPE_FRAGMENT_MORE, MSG_TYPE_FRAGMENT_END]);
 
 /** Noise's 65535-byte transport limit, minus the 16-byte AEAD tag. */
 export const MAX_TRANSPORT_PLAINTEXT = 65535 - 16;
@@ -40,6 +51,25 @@ export class NoiseTransport {
   private reassemblyBuffer: Buffer[] | null = null;
   private reassemblyLength = 0;
   private reassemblyType: number | null = null;
+  private reassemblyLegacy = false;
+
+  /**
+   * Send oversized messages with the pre-rc1 `2`/`3` framing.
+   *
+   * Set for a peer that predates #172, which would read type-1 fragments as an
+   * unknown binary ID and drop them. Off by default: rc1 peers in turn drop 2/3.
+   */
+  legacyFragmentFraming = false;
+
+  /**
+   * Runs once per inbound pre-rc1 `2`/`3` fragmented message, which is reassembled.
+   *
+   * Accepting them costs an rc1 peer nothing — it never sends IDs 2/3 — and keeps
+   * every older peer readable, so it is on by default; the owner can replace it to
+   * flag the peer. Set it to null to deliver 2/3 frames as ordinary binary messages
+   * with an unknown ID instead, as a strict rc1 receiver would.
+   */
+  onLegacyFragment: (() => void) | null = () => {};
 
   constructor(private session: NoiseSession) {
     if (!session.handshakeComplete) {
@@ -71,6 +101,9 @@ export class NoiseTransport {
    */
   encodeBinary(data: Buffer): Buffer[] {
     if (!data.length) throw new NoiseError('binary payload must include a leading type byte');
+    if (TRANSPORT_BINARY_TYPES.has(data[0])) {
+      throw new NoiseError(`binary type ${data[0]} is reserved for the transport`);
+    }
     return this.encodePlaintext(data);
   }
 
@@ -78,7 +111,8 @@ export class NoiseTransport {
     if (plaintext.length <= MAX_TRANSPORT_PLAINTEXT) {
       return [this.session.encrypt(plaintext)];
     }
-    return fragment(plaintext).map((frame) => this.session.encrypt(frame));
+    const frames = this.legacyFragmentFraming ? fragment(plaintext) : fragmentMessage(plaintext);
+    return frames.map((frame) => this.session.encrypt(frame));
   }
 
   /**
@@ -96,56 +130,90 @@ export class NoiseTransport {
       throw new NoiseError('empty plaintext after Noise decrypt');
     }
     const typeByte = plaintext[0];
-    if (typeByte === MSG_TYPE_FRAGMENT_MORE) return this.onFragmentMore(plaintext);
-    if (typeByte === MSG_TYPE_FRAGMENT_END) return this.onFragmentEnd(plaintext);
+    if (typeByte === MSG_TYPE_FRAGMENT) return this.onFragment(plaintext);
+    if (
+      (typeByte === MSG_TYPE_FRAGMENT_MORE || typeByte === MSG_TYPE_FRAGMENT_END)
+      && this.onLegacyFragment
+    ) {
+      return this.onLegacyFragmentFrame(plaintext);
+    }
     if (this.reassemblyBuffer) {
-      this.resetReassembly();
-      throw new NoiseError('non-fragment frame while a fragmented message is in flight');
+      this.fail('non-fragment frame while a fragmented message is in flight');
     }
     return dispatch(plaintext);
   }
 
-  private onFragmentMore(plaintext: Buffer): null {
-    if (!this.reassemblyBuffer) {
-      if (plaintext.length < 2) {
-        throw new NoiseError('fragment-more start frame missing its original type');
-      }
-      this.reassemblyType = plaintext[1];
-      this.reassemblyBuffer = [Buffer.from(plaintext.subarray(2))];
-      this.reassemblyLength = plaintext.length - 2;
-      return null;
+  /** A type-1 fragment, checked against every malformed-sequence rule of rc1 messaging.md. */
+  private onFragment(plaintext: Buffer): DecryptedFrame | null {
+    if (plaintext.length < 2) this.fail('fragment frame missing flags byte');
+    const flags = plaintext[1];
+    if (flags & FRAGMENT_FLAGS_RESERVED) {
+      this.fail(`fragment flags 0x${flags.toString(16).padStart(2, '0')} set reserved bits`);
     }
-    this.appendFragment(plaintext.subarray(1));
-    return null;
+    let data: Buffer;
+    if (flags & FRAGMENT_FLAG_FIRST) {
+      if (this.reassemblyBuffer) this.fail('first fragment while a fragmented message is in flight');
+      if (plaintext.length < 3) this.fail('first fragment missing orig_type');
+      if (plaintext[2] === MSG_TYPE_FRAGMENT) this.fail('first fragment has orig_type 1');
+      this.startReassembly(plaintext[2], false);
+      data = plaintext.subarray(3);
+    } else if (!this.reassemblyBuffer) {
+      this.fail('continuation fragment with no fragmented message in flight');
+    } else if (this.reassemblyLegacy) {
+      this.fail('type 1 fragment inside a legacy fragmented message');
+    } else {
+      data = plaintext.subarray(2);
+    }
+    return this.appendFragment(data!, (flags & FRAGMENT_FLAG_LAST) !== 0);
   }
 
-  private onFragmentEnd(plaintext: Buffer): DecryptedFrame {
-    if (!this.reassemblyBuffer || this.reassemblyType === null) {
-      this.resetReassembly();
-      throw new NoiseError('fragment-end frame with no fragmented message in flight');
+  /** A pre-rc1 `2`/`3` fragment; only reached when the owner opted in. */
+  private onLegacyFragmentFrame(plaintext: Buffer): DecryptedFrame | null {
+    const last = plaintext[0] === MSG_TYPE_FRAGMENT_END;
+    if (!this.reassemblyBuffer) {
+      if (last) this.fail('fragment-end frame with no fragmented message in flight');
+      if (plaintext.length < 2) this.fail('fragment-more start frame missing its original type');
+      if (TRANSPORT_BINARY_TYPES.has(plaintext[1])) {
+        this.fail(`legacy fragment has reserved orig_type ${plaintext[1]}`);
+      }
+      this.onLegacyFragment?.();
+      this.startReassembly(plaintext[1], true);
+      return this.appendFragment(plaintext.subarray(2), false);
     }
-    this.appendFragment(plaintext.subarray(1));
-    const reassembled = Buffer.concat([
-      Buffer.from([this.reassemblyType]),
-      ...this.reassemblyBuffer,
-    ]);
+    if (!this.reassemblyLegacy) this.fail('legacy fragment inside a type 1 fragmented message');
+    return this.appendFragment(plaintext.subarray(1), last);
+  }
+
+  private startReassembly(originalType: number, legacy: boolean): void {
+    this.reassemblyBuffer = [];
+    this.reassemblyLength = 0;
+    this.reassemblyType = originalType;
+    this.reassemblyLegacy = legacy;
+  }
+
+  private appendFragment(data: Buffer, last: boolean): DecryptedFrame | null {
+    if (this.reassemblyLength + data.length > MAX_REASSEMBLED_MESSAGE_BYTES) {
+      this.fail('fragmented message exceeds the maximum reassembly size');
+    }
+    this.reassemblyBuffer!.push(Buffer.from(data));
+    this.reassemblyLength += data.length;
+    if (!last) return null;
+    const reassembled = Buffer.concat([Buffer.from([this.reassemblyType!]), ...this.reassemblyBuffer!]);
     this.resetReassembly();
     return dispatch(reassembled);
   }
 
-  private appendFragment(data: Buffer): void {
-    if (this.reassemblyLength + data.length > MAX_REASSEMBLED_MESSAGE_BYTES) {
-      this.resetReassembly();
-      throw new NoiseError('fragmented message exceeds the maximum reassembly size');
-    }
-    this.reassemblyBuffer!.push(Buffer.from(data));
-    this.reassemblyLength += data.length;
+  /** Drop any partial message and throw: every sequence error is grounds to close. */
+  private fail(message: string): never {
+    this.resetReassembly();
+    throw new NoiseError(message);
   }
 
   private resetReassembly(): void {
     this.reassemblyBuffer = null;
     this.reassemblyLength = 0;
     this.reassemblyType = null;
+    this.reassemblyLegacy = false;
   }
 }
 
@@ -156,7 +224,33 @@ function dispatch(plaintext: Buffer): DecryptedFrame {
   return { kind: 'binary', data: Buffer.from(plaintext) };
 }
 
-/** Split an oversized type-prefixed plaintext into fragment frames. */
+/** Split an oversized type-prefixed plaintext into type-1 fragment frames (rc1, #172). */
+export function fragmentMessage(plaintext: Buffer): Buffer[] {
+  const originalType = plaintext[0];
+  const body = plaintext.subarray(1);
+  // The opening frame spends three bytes on its header (type, flags, original
+  // type), every continuation two (type, flags).
+  const firstCapacity = MAX_TRANSPORT_PLAINTEXT - 3;
+  const contCapacity = MAX_TRANSPORT_PLAINTEXT - 2;
+  const chunks: Buffer[] = [body.subarray(0, firstCapacity)];
+  for (let offset = firstCapacity; offset < body.length; offset += contCapacity) {
+    chunks.push(body.subarray(offset, offset + contCapacity));
+  }
+  return chunks.map((chunk, index) => {
+    const flags = index === chunks.length - 1 ? FRAGMENT_FLAG_LAST : 0;
+    const header = index === 0
+      ? Buffer.from([MSG_TYPE_FRAGMENT, flags | FRAGMENT_FLAG_FIRST, originalType])
+      : Buffer.from([MSG_TYPE_FRAGMENT, flags]);
+    return Buffer.concat([header, chunk]);
+  });
+}
+
+/**
+ * Split into the pre-rc1 `2`/`3` framing, for a peer that predates #172.
+ *
+ * @deprecated Kept under its original name for compatibility; rc1 peers need
+ * {@link fragmentMessage}.
+ */
 export function fragment(plaintext: Buffer): Buffer[] {
   const originalType = plaintext[0];
   const body = plaintext.subarray(1);

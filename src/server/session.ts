@@ -708,8 +708,11 @@ export class SendspinSession {
     let decoded;
     try {
       decoded = this.transport.decode(frame);
-    } catch {
-      this.closeWith(1008, 'Noise transport frame failed authentication');
+    } catch (error) {
+      // A failed tag or a malformed fragment sequence: both are protocol errors.
+      const reason = error instanceof Error ? error.message : 'Noise transport frame failed';
+      this.flagNoncompliance(reason);
+      this.closeWith(1002, reason.slice(0, 120));
       return;
     }
     if (!decoded) return; // A fragment; the message is still being assembled.
@@ -790,6 +793,11 @@ export class SendspinSession {
       !encrypted
       || (payload && typeof payload === 'object' && 'trust_level' in payload)
       || Array.isArray(playerSupport?.supported_commands);
+    if (this.transport) {
+      this.transport.legacyFragmentFraming = this.legacyWire;
+      this.transport.onLegacyFragment = () =>
+        this.flagNoncompliance('fragment used the pre-rc1 binary message IDs 2/3');
+    }
     /*
      * Read the support object that belongs to the visualizer role we actually
      * activated, not whichever key happens to be present.
