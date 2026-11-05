@@ -309,6 +309,15 @@ export class SendspinCore {
     return this.getSession(clientId)?.getPairingRequired() ?? null;
   }
 
+  /**
+   * Declare or drop `'playback'` on this client's encrypted rc1 connection. Drop it
+   * when its group stops so another server may take the client (spec #314); a later
+   * stream start raises it again by itself.
+   */
+  setPlaybackActive(clientId: string, active: boolean): void {
+    this.getSession(clientId)?.setPlaybackActive(active);
+  }
+
   /** End only the player and visualizer streams, keeping the artwork up: a pause (spec #346). */
   endPlaybackStreams(clientId: string): void {
     this.getSession(clientId)?.endPlaybackStreams();

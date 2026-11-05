@@ -1862,7 +1862,17 @@ export class SendspinSession {
    * implemented, so admission rests entirely on the Sentinel PSK.
    */
   private sendServerActivate(): void {
-    this.declaredActivities = this.pairingRequired ? [] : ['playback'];
+    /*
+     * rc1: declare 'playback' only while it is wanted, since activities decide which
+     * of several servers a client admits (connection.md "Multiple servers"). Like
+     * aiosendspin's `_initial_activities`, a playback dial starts with it and any
+     * other connection without; the first player or visualizer stream/start, or
+     * source start, raises it (see raisePlayback), and setPlaybackActive(false)
+     * drops it. A legacy peer keeps the 'playback' it always got.
+     */
+    this.declaredActivities =
+      this.pairingRequired ? []
+        : this.legacyWire || this.connectionReason === ConnectionReason.PLAYBACK ? ['playback'] : [];
     this.sendJson({
       type: 'server/activate',
       payload: {
@@ -1870,6 +1880,35 @@ export class SendspinSession {
         active_roles: this.roles.map((r) => r as any),
       },
     });
+  }
+
+  /**
+   * Declare or drop the `'playback'` activity on this encrypted rc1 connection.
+   *
+   * Raising it is rarely needed by hand: a player or visualizer `stream/start` or
+   * a source `start` raises it first. Dropping it is the host's call, when the
+   * client's group stops (not on a pause or track change, spec main #314): the
+   * player and visualizer streams are ended first, as the spec requires, then
+   * `server/activate` goes out with the new activities and no `active_roles`
+   * (they persist). A no-op on a legacy or plaintext peer and on an idle session.
+   */
+  setPlaybackActive(active: boolean): void {
+    if (!this.ready || this.noisePhase !== 'encrypted' || this.legacyWire || this.pairingRequired) return;
+    const declared = this.declaredActivities.includes('playback');
+    if (active === declared) return;
+    if (!active) {
+      this.sendStreamEnd(['player', 'visualizer']);
+      this.pendingStarts.delete('player');
+      this.pendingStarts.delete('visualizer');
+      this.pendingSourceStart = null;
+    }
+    this.declaredActivities = active ? ['playback'] : [];
+    this.sendJson({ type: 'server/activate', payload: { activities: this.declaredActivities } });
+  }
+
+  /** Declare `'playback'` ahead of something that needs it (no-op when declared or not allowed). */
+  private raisePlayback(): void {
+    this.setPlaybackActive(true);
   }
 
   /**
@@ -2235,7 +2274,11 @@ export class SendspinSession {
   ): ServerCommandPayload['source'] | undefined {
     if (!this.roles.includes(Roles.SOURCE)) return undefined;
     if (request.command === SourceCommand.STOP) this.pendingSourceStart = null;
-    if (request.command !== SourceCommand.START || this.sourceStartAllowed()) return request;
+    if (request.command !== SourceCommand.START) return request;
+    if (this.sourceStartAllowed()) {
+      this.raisePlayback();
+      return request;
+    }
     this.pendingSourceStart = { ...request };
     return undefined;
   }
@@ -2249,6 +2292,7 @@ export class SendspinSession {
     if (!this.pendingSourceStart || !this.sourceStartAllowed()) return;
     const source = this.pendingSourceStart;
     this.pendingSourceStart = null;
+    this.raisePlayback();
     this.sendJson({ type: 'server/command', payload: { source } });
   }
 
@@ -3016,7 +3060,11 @@ export class SendspinSession {
           : this.visualizerStateReceived || this.legacyVisualizer || !this.roles.includes(Roles.VISUALIZER);
     // A client that never reported `available` (flagged when its state arrives) is
     // taken as available rather than held forever.
-    if (this.initialStateReceived && this.available !== false && stateReceived) return false;
+    if (this.initialStateReceived && this.available !== false && stateReceived) {
+      // Without 'playback' the client ignores player and visualizer streams (#314).
+      if (family !== 'artwork') this.raisePlayback();
+      return false;
+    }
     this.pendingStarts.add(family);
     return true;
   }
