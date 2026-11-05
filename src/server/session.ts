@@ -848,7 +848,9 @@ export class SendspinSession {
     }
     this.clientName = typeof payload?.name === 'string' ? payload.name.trim() : null;
     const supportedRoles: RoleName[] = Array.isArray(payload.supported_roles) ? payload.supported_roles : [];
-    if (!supportedRoles.length) {
+    // An empty list is legal under encryption: the client is answered with an
+    // activation that names no roles. Only a transition-mode hello must have one.
+    if (!supportedRoles.length && !encrypted) {
       try {
         this.ws.close(1008, 'missing supported_roles');
       } catch {
@@ -893,28 +895,40 @@ export class SendspinSession {
       payload.visualizer_support ??
       null;
     const sourceSupport = payload['source@v1_support'] ?? payload.source_support ?? null;
+    /*
+     * A role whose required support object is missing is not activated.
+     *
+     * rc1 has the server skip such a role rather than drop the client, so an
+     * encrypted peer keeps its other roles. A transition-mode peer keeps the
+     * close it always got.
+     */
+    const missingSupport: Array<[RoleName, string]> = [];
     if (this.roles.includes(Roles.PLAYER) && !playerSupport) {
-      try {
-        this.ws.close(1008, 'missing player support');
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-    if (this.roles.includes(Roles.ARTWORK) && !artworkSupport) {
-      try {
-        this.ws.close(1008, 'missing artwork support');
-      } catch {
-        /* ignore */
-      }
-      return;
+      missingSupport.push([Roles.PLAYER, 'missing player support']);
     }
     if (
       (this.roles.includes(Roles.VISUALIZER) || activatedDraftVisualizer) &&
       !visualizerSupport
     ) {
+      missingSupport.push([
+        activatedDraftVisualizer ? Roles.VISUALIZER_DRAFT_R1 : Roles.VISUALIZER,
+        'missing visualizer support',
+      ]);
+    }
+    if (missingSupport.length) {
+      if (!encrypted) {
+        this.closeWith(1008, missingSupport[0][1]);
+        return;
+      }
+      for (const [role, reason] of missingSupport) {
+        this.flagNoncompliance(`${reason}: did not activate ${role}`);
+      }
+      const dropped = new Set(missingSupport.map(([role]) => role));
+      this.roles = this.roles.filter((role) => !dropped.has(role));
+    }
+    if (this.roles.includes(Roles.ARTWORK) && !artworkSupport) {
       try {
-        this.ws.close(1008, 'missing visualizer support');
+        this.ws.close(1008, 'missing artwork support');
       } catch {
         /* ignore */
       }
@@ -1201,11 +1215,17 @@ export class SendspinSession {
    * only; the reference calls it `LegacyServerHelloMessage` and still accepts it.
    */
   private sendServerHello(): void {
-    if (!this.roles.length) return;
+    /*
+     * An encrypted client waits for `server/activate` before it may send anything,
+     * so it is owed one even when no role resolved — `active_roles: []` — or it
+     * sits on a provisional connection until it gives up (rc1 messaging.md,
+     * `server/activate`; aiosendspin always sends it).
+     */
     if (this.noisePhase === 'encrypted') {
       this.sendServerActivate();
       return;
     }
+    if (!this.roles.length) return;
     const payload: ServerHelloPayload = {
       server_id: this.serverId,
       name: this.serverName,
