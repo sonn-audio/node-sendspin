@@ -143,6 +143,7 @@ export enum SourceClientCommand {
 }
 
 export enum PictureFormat {
+  /** @deprecated Removed in 1.0.0-rc1 (#168); only a legacy (hello-declared) artwork peer may use it. */
   BMP = 'bmp',
   JPEG = 'jpeg',
   PNG = 'png',
@@ -490,6 +491,21 @@ export interface ClientStatePayload {
   state?: ClientStateType;
   player?: PlayerStatePayload;
   source?: SourceStatePayload;
+  /** The artwork channels the client wants (1.0.0-rc1, #195); replaces the hello support object. */
+  artwork?: ClientStateArtwork;
+}
+
+/** One channel of a `client/state` artwork object. `format`/`width`/`height` are required unless `source` is `none`. */
+export interface ClientStateArtworkChannel {
+  source: ArtworkSource | 'album' | 'artist' | 'none';
+  format?: 'jpeg' | 'png';
+  width?: number;
+  height?: number;
+}
+
+/** `client/state` artwork object: 1-4 channels, positional; an uncovered index is `source: none`. */
+export interface ClientStateArtwork {
+  channels: ClientStateArtworkChannel[];
 }
 
 export interface ClientStateMessage {

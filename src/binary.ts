@@ -81,3 +81,48 @@ export function stampSendAhead(chunk: Buffer, nowUs: number): void {
   const timestampUs = Number(chunk.readBigInt64BE(1));
   chunk.writeUInt32BE(computeSendAhead(timestampUs, nowUs), PLAYER_AUDIO_SEND_AHEAD_OFFSET);
 }
+
+/*
+ * Artwork transfers (spec 1.0.0-rc1, #188): an image goes out as a 14-byte announce
+ * `[type][0x02][timestamp int64][total_size uint32]` followed by parts
+ * `[type][0x00][data]`, each message at most 65519 bytes so it fits one Noise
+ * transport message unfragmented. `[type][0x01]` cancels a transfer in flight. A
+ * pre-rc1 (hello-declared) artwork peer instead reads one `[type][timestamp][image]`.
+ */
+
+export const ARTWORK_FLAG_CANCEL = 0x01;
+export const ARTWORK_FLAG_ANNOUNCE = 0x02;
+export const ARTWORK_RESERVED_FLAGS = 0xfc;
+export const ARTWORK_MAX_MESSAGE_SIZE = 65519;
+export const ARTWORK_ANNOUNCE_SIZE = 14;
+export const ARTWORK_MAX_PART_DATA_SIZE = ARTWORK_MAX_MESSAGE_SIZE - 2;
+
+function artworkType(channel: number): number {
+  if (!Number.isInteger(channel) || channel < 0 || channel > 3) {
+    throw new Error(`artwork channel must be 0-3, got ${channel}`);
+  }
+  return BinaryMessageType.ARTWORK_CHANNEL_0 + channel;
+}
+
+export function packArtworkAnnounce(channel: number, timestampUs: number, totalSize: number): Buffer {
+  const buffer = Buffer.alloc(ARTWORK_ANNOUNCE_SIZE);
+  buffer.writeUInt8(artworkType(channel), 0);
+  buffer.writeUInt8(ARTWORK_FLAG_ANNOUNCE, 1);
+  buffer.writeBigInt64BE(BigInt(Math.round(timestampUs)), 2);
+  buffer.writeUInt32BE(totalSize, 10);
+  return buffer;
+}
+
+/** The part messages carrying `image` on `channel`, each within the 65519-byte cap. */
+export function packArtworkParts(channel: number, image: Buffer): Buffer[] {
+  const prefix = Buffer.from([artworkType(channel), 0]);
+  const parts: Buffer[] = [];
+  for (let offset = 0; offset < image.length; offset += ARTWORK_MAX_PART_DATA_SIZE) {
+    parts.push(Buffer.concat([prefix, image.subarray(offset, offset + ARTWORK_MAX_PART_DATA_SIZE)]));
+  }
+  return parts;
+}
+
+export function packArtworkCancel(channel: number): Buffer {
+  return Buffer.from([artworkType(channel), ARTWORK_FLAG_CANCEL]);
+}

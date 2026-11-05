@@ -5,6 +5,9 @@ import {
   BINARY_HEADER_SIZE,
   LEGACY_PLAYER_AUDIO_HEADER_SIZE,
   PLAYER_AUDIO_HEADER_SIZE,
+  packArtworkAnnounce,
+  packArtworkCancel,
+  packArtworkParts,
   packBinaryHeaderRaw,
   packPlayerAudioHeader,
   stampSendAhead,
@@ -210,6 +213,22 @@ export interface SendspinSourceStreamFormat {
   codecHeader?: string;
 }
 
+/** One artwork channel as the client declared it, in the shape core consumes. */
+export interface SendspinArtworkChannel {
+  source: 'album' | 'artist' | 'none';
+  format: 'jpeg' | 'png' | 'bmp';
+  width: number;
+  height: number;
+}
+
+/** One channel of an rc1 artwork `stream/start`: a `none` channel carries no format or size. */
+type SendspinArtworkStreamChannel =
+  | { source: 'none' }
+  | { source: 'album' | 'artist'; format: 'jpeg' | 'png' | 'bmp'; width: number; height: number };
+
+/** Below this many bytes queued on the socket, the next artwork part may go out. */
+const ARTWORK_DRAIN_BYTES = 64 * 1024;
+
 export interface SendspinSessionHooks {
   onPlayerState?: (session: SendspinSession, update: SendspinPlayerStateUpdate) => void;
   onGroupCommand?: (session: SendspinSession, command: SendspinGroupCommand) => void;
@@ -230,6 +249,12 @@ export interface SendspinSessionHooks {
    * consumer needs it to re-pace or re-shape what it feeds in.
    */
   onVisualizerFormatChanged?: (session: SendspinSession, config: VisualizerStreamConfig) => void;
+  /**
+   * An rc1 artwork client changed its channels in `client/state` while its stream
+   * was up. The session has already re-sent `stream/start` with the new channels;
+   * images for them have to be re-encoded at the new size and sent again.
+   */
+  onArtworkChannelsChanged?: (session: SendspinSession, channels: SendspinArtworkChannel[]) => void;
   onIdentified?: (session: SendspinSession, req: IncomingMessage | null) => void;
   onDisconnected?: (session: SendspinSession) => void;
   onFormatChanged?: (session: SendspinSession, format: PlayerFormat) => void;
@@ -257,12 +282,7 @@ export class SendspinSession {
   /** Media commands this peer's library is too old to name; see peer-compat. */
   private blindMediaCommands: ReadonlySet<MediaCommand> = new Set<MediaCommand>();
   private sourceSupport: ClientHelloSourceSupport | null = null;
-  private artworkChannels: Array<{
-    source: 'album' | 'artist' | 'none';
-    format: 'jpeg' | 'png' | 'bmp';
-    width: number;
-    height: number;
-  }> = [];
+  private artworkChannels: SendspinArtworkChannel[] = [];
   /**
    * How this peer speaks, decided once at hello time as the reference does.
    *
@@ -272,8 +292,21 @@ export class SendspinSession {
    * the 9-byte audio header, the 2/3 fragment framing, and so on.
    */
   private legacyWire = false;
+  /** The hello declared `artwork@v1_support` (pre-#195), so artwork uses the single-message wire (pre-#188). */
+  private legacyArtwork = false;
   /** The hello carried visualizer stream config (`types`/`rate_max`/`spectrum`), pre-#195. */
   private legacyVisualizer = false;
+  /** An rc1 artwork peer's channels arrived in `client/state`; until then no artwork may be sent. */
+  private artworkStateReceived = false;
+  /** An artwork `stream/start` was asked for before the channels were known. */
+  private artworkStartPending = false;
+  /** The rc1 artwork stream is active; carries the 4-channel config it was started with. */
+  private artworkStreamConfigs: SendspinArtworkStreamChannel[] | null = null;
+  /** Images waiting to be transferred, latest per channel, in arrival order. */
+  private readonly artworkQueue = new Map<number, Buffer>();
+  /** The one transfer allowed in flight across all channels. */
+  private artworkInFlight: { channel: number; cancelled: boolean } | null = null;
+  private artworkPumping = false;
   private visualizerSupport: VisualizerSupport | null = null;
   /** Last visualizer@v1 config we announced, so a renegotiation can patch it. */
   private visualizerStreamConfig: VisualizerStreamConfig | null = null;
@@ -367,6 +400,11 @@ export class SendspinSession {
    */
   isLegacyWire(): boolean {
     return this.legacyWire;
+  }
+
+  /** Whether artwork goes out as one `[type][timestamp][image]` message (hello-declared artwork). */
+  usesLegacyArtworkWire(): boolean {
+    return this.legacyArtwork;
   }
 
   /** Whether the visualizer stream config came from the hello rather than `client/state`. */
@@ -558,8 +596,8 @@ export class SendspinSession {
       .map((fmt: SupportedAudioFormat) => ({ ...fmt }));
   }
 
-  getArtworkChannels(): SendspinSession['artworkChannels'] {
-    return [...this.artworkChannels];
+  getArtworkChannels(): SendspinArtworkChannel[] {
+    return this.artworkChannels.map((channel) => ({ ...channel }));
   }
 
   destroy(): void {
@@ -872,6 +910,7 @@ export class SendspinSession {
       !encrypted
       || (payload && typeof payload === 'object' && 'trust_level' in payload)
       || Array.isArray(playerSupport?.supported_commands);
+    this.legacyArtwork = Boolean(artworkSupport && typeof artworkSupport === 'object');
     if (this.transport) {
       this.transport.legacyFragmentFraming = this.legacyWire;
       this.transport.onLegacyFragment = () =>
@@ -900,7 +939,9 @@ export class SendspinSession {
      *
      * rc1 has the server skip such a role rather than drop the client, so an
      * encrypted peer keeps its other roles. A transition-mode peer keeps the
-     * close it always got.
+     * close it always got. `artwork@v1_support` is no longer required at all
+     * (#195 moved the channels into `client/state`), and neither is
+     * `source@v1_support` (#335 removed it; an absent one reads as `{}`).
      */
     const missingSupport: Array<[RoleName, string]> = [];
     if (this.roles.includes(Roles.PLAYER) && !playerSupport) {
@@ -926,15 +967,9 @@ export class SendspinSession {
       const dropped = new Set(missingSupport.map(([role]) => role));
       this.roles = this.roles.filter((role) => !dropped.has(role));
     }
-    if (this.roles.includes(Roles.ARTWORK) && !artworkSupport) {
-      try {
-        this.ws.close(1008, 'missing artwork support');
-      } catch {
-        /* ignore */
-      }
-      return;
+    if (this.roles.includes(Roles.ARTWORK) && !artworkSupport && !encrypted) {
+      this.flagNoncompliance('transition-mode hello activated artwork without artwork@v1_support');
     }
-    // `source@v1_support` is no longer required (spec #335 removed it); an absent one reads as `{}`.
     if (this.roles.includes(Roles.SOURCE) && !sourceSupport && this.legacyWire) {
       this.flagNoncompliance('legacy hello activated source without source@v1_support');
     }
@@ -955,8 +990,9 @@ export class SendspinSession {
       this.artworkChannels = artworkChannels.map((c: any) => ({
         source: c?.source === 'artist' ? 'artist' : c?.source === 'none' ? 'none' : 'album',
         format: c?.format === 'png' ? 'png' : c?.format === 'bmp' ? 'bmp' : 'jpeg',
-        width: typeof c?.media_width === 'number' ? c.media_width : 800,
-        height: typeof c?.media_height === 'number' ? c.media_height : 800,
+        // The rc1 names (#168) win over the pre-rename ones when both are present.
+        width: typeof c?.width === 'number' ? c.width : typeof c?.media_width === 'number' ? c.media_width : 800,
+        height: typeof c?.height === 'number' ? c.height : typeof c?.media_height === 'number' ? c.media_height : 800,
       }));
     }
     if (this.roles.includes(Roles.VISUALIZER) && visualizerSupport) {
@@ -998,6 +1034,10 @@ export class SendspinSession {
   }
 
   private handleClientState(payload: ClientStateMessage['payload']): void {
+    // Before the identification below, so a consumer reacting to it already sees the channels.
+    if (payload.artwork !== undefined) {
+      if (!this.handleArtworkState(payload.artwork)) return;
+    }
     if (!this.initialStateReceived) {
       this.initialStateReceived = true;
       if (this.initialStateTimer) {
@@ -1078,6 +1118,74 @@ export class SendspinSession {
       this.sourceState = payload.source.state ?? null;
       this.sourceSignal = payload.source.signal ?? null;
     }
+  }
+
+  /**
+   * Take an rc1 artwork client's channels from its `client/state` (#195).
+   *
+   * Returns false when the message must go no further (the connection is closing).
+   * A hello-declared (pre-#195) artwork peer keeps the channels it declared there.
+   */
+  private handleArtworkState(raw: unknown): boolean {
+    if (!this.roles.includes(Roles.ARTWORK)) {
+      this.flagNoncompliance('client/state carried an artwork object without the artwork role');
+      return true;
+    }
+    if (this.legacyArtwork) {
+      this.flagNoncompliance('client/state carried an artwork object after a hello that declared artwork');
+      return true;
+    }
+    const list = (raw as { channels?: unknown } | null)?.channels;
+    if (!Array.isArray(list) || list.length < 1) {
+      this.flagNoncompliance('client/state artwork object has no channels');
+      return true;
+    }
+    if (list.length > 4) {
+      this.closeWith(1002, 'artwork declares more than 4 channels');
+      return false;
+    }
+    const channels: SendspinArtworkChannel[] = [];
+    for (const entry of list as any[]) {
+      const source = entry?.source;
+      if (source === 'none') {
+        channels.push({ source: 'none', format: 'jpeg', width: 0, height: 0 });
+        continue;
+      }
+      if (source !== 'album' && source !== 'artist') {
+        this.flagNoncompliance(`client/state artwork channel has an unknown source ${String(source)}`);
+        return true;
+      }
+      if ('media_width' in (entry ?? {}) || 'media_height' in (entry ?? {})) {
+        this.flagNoncompliance('client/state artwork used pre-rename dimension keys media_width/media_height');
+      }
+      const width = typeof entry.width === 'number' ? entry.width : entry.media_width;
+      const height = typeof entry.height === 'number' ? entry.height : entry.media_height;
+      const format = entry.format;
+      if (format === 'bmp') {
+        this.flagNoncompliance("client/state artwork declared the removed 'bmp' format");
+      }
+      if (
+        (format !== 'jpeg' && format !== 'png' && format !== 'bmp')
+        || !Number.isInteger(width) || width <= 0
+        || !Number.isInteger(height) || height <= 0
+      ) {
+        this.flagNoncompliance('client/state artwork channel needs a format and a positive width and height');
+        return true;
+      }
+      channels.push({ source, format, width, height });
+    }
+    const changed = JSON.stringify(channels) !== JSON.stringify(this.artworkChannels);
+    this.artworkChannels = channels;
+    this.artworkStateReceived = true;
+    if (this.artworkStreamConfigs) {
+      if (changed) {
+        this.startArtworkStream();
+        this.hooks.onArtworkChannelsChanged?.(this, this.getArtworkChannels());
+      }
+    } else if (this.artworkStartPending) {
+      this.startArtworkStream();
+    }
+    return true;
   }
 
   private handleClientCommand(payload: {
@@ -1311,6 +1419,10 @@ export class SendspinSession {
 
   sendStreamEnd(roles?: RoleName[]): void {
     if (!this.ready) return;
+    if (!roles || roles.some((role) => String(role).split('@')[0] === 'artwork')) {
+      // rc1: a transfer in flight is cancelled before the artwork stream/end.
+      this.endArtworkStream();
+    }
     const payload: StreamEndPayload = {
       server_transmitted: serverNowUs(),
       roles: this.filterStreamRoles(roles, STREAM_END_ROLE_FAMILIES),
@@ -1507,11 +1619,22 @@ export class SendspinSession {
     this.sendJson(message);
   }
 
-  sendArtworkStreamStart(
-    channels: Array<{ source: 'album' | 'artist' | 'none'; format: 'jpeg' | 'png' | 'bmp'; width: number; height: number }>,
-  ): void {
+  /**
+   * Start (or re-start) the artwork stream.
+   *
+   * For a hello-declared (pre-rc1) artwork peer `channels` is sent as given, in
+   * full, as it always was. For an rc1 peer each channel of `stream/start` MUST
+   * match the client's own `client/state` declaration, so `channels` is not used:
+   * the session streams what the client declared, waits for that declaration if
+   * it has not arrived yet, and skips a `stream/start` that would change nothing.
+   */
+  sendArtworkStreamStart(channels: SendspinArtworkChannel[]): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.ARTWORK)) return;
+    if (!this.legacyArtwork) {
+      this.startArtworkStream();
+      return;
+    }
     this.artworkChannels = channels;
     const message = {
       type: 'stream/start',
@@ -1530,14 +1653,132 @@ export class SendspinSession {
     this.sendJson(message as any);
   }
 
+  /**
+   * Show `imageData` on an artwork channel, or clear it with null.
+   *
+   * A pre-rc1 artwork peer gets one `[type][timestamp][image]` message (a bare
+   * header clears). An rc1 peer gets a transfer (#188): an announce, then parts of
+   * at most 65519 bytes each, paced against the socket, with one transfer in flight
+   * across all channels; a clear is an announce of size 0. A new image for the
+   * channel in flight cancels that transfer first. Nothing goes out for a channel
+   * the stream does not carry, or while no artwork stream is active.
+   */
   sendArtwork(channel: 0 | 1 | 2 | 3, imageData: Buffer | null): void {
     if (!this.ready) return;
-    const header = packBinaryHeaderRaw(
-      BinaryMessageType.ARTWORK_CHANNEL_0 + channel,
-      serverNowUs(),
-    );
-    const payload = imageData ? Buffer.concat([header, imageData]) : header;
-    this.sendBinary(payload);
+    if (this.legacyArtwork) {
+      const header = packBinaryHeaderRaw(
+        BinaryMessageType.ARTWORK_CHANNEL_0 + channel,
+        serverNowUs(),
+      );
+      const payload = imageData ? Buffer.concat([header, imageData]) : header;
+      this.sendBinary(payload);
+      return;
+    }
+    if (!this.roles.includes(Roles.ARTWORK)) return;
+    const configs = this.artworkStreamConfigs;
+    if (!configs || configs[channel]?.source === 'none' || configs[channel] === undefined) return;
+    if (this.artworkInFlight?.channel === channel) {
+      this.cancelArtworkInFlight();
+    }
+    this.artworkQueue.delete(channel);
+    this.artworkQueue.set(channel, imageData ?? Buffer.alloc(0));
+    void this.pumpArtwork();
+  }
+
+  /** The 4-channel stream configuration an rc1 client's declaration implies. */
+  private artworkStreamConfigsFor(channels: SendspinArtworkChannel[]): SendspinArtworkStreamChannel[] {
+    const configs: SendspinArtworkStreamChannel[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const c = channels[i];
+      configs.push(
+        !c || c.source === 'none'
+          ? { source: 'none' }
+          : { source: c.source, format: c.format, width: c.width, height: c.height },
+      );
+    }
+    return configs;
+  }
+
+  /** Send an rc1 artwork `stream/start` for the declared channels, if it would change anything. */
+  private startArtworkStream(): void {
+    if (!this.artworkStateReceived) {
+      this.artworkStartPending = true;
+      return;
+    }
+    this.artworkStartPending = false;
+    const next = this.artworkStreamConfigsFor(this.artworkChannels);
+    const previous = this.artworkStreamConfigs;
+    if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
+    if (previous) {
+      // Queued images may be encoded for the old configuration.
+      this.cancelArtworkInFlight();
+      this.artworkQueue.clear();
+      // A channel must be cleared, now, before the stream/start that stops streaming it.
+      const now = serverNowUs();
+      next.forEach((config, channel) => {
+        if (config.source === 'none' && previous[channel].source !== 'none') {
+          this.sendBinary(packArtworkAnnounce(channel, now, 0));
+        }
+      });
+    }
+    const streamed = next.map((c, i) => (c.source === 'none' ? -1 : i)).filter((i) => i >= 0);
+    // Truncated after the last streamed channel; with none streamed the stream
+    // still starts, so a later client/state can switch a channel on.
+    const channels = streamed.length ? next.slice(0, streamed[streamed.length - 1] + 1) : [];
+    this.artworkStreamConfigs = next;
+    this.sendJson({
+      type: 'stream/start',
+      payload: { server_transmitted: serverNowUs(), artwork: { channels } },
+    });
+  }
+
+  /** Cancel the transfer in flight, if any, so the next announce is legal. */
+  private cancelArtworkInFlight(): void {
+    const inFlight = this.artworkInFlight;
+    if (!inFlight) return;
+    inFlight.cancelled = true;
+    this.artworkInFlight = null;
+    this.sendBinary(packArtworkCancel(inFlight.channel));
+  }
+
+  /** Before an artwork `stream/end`: no transfer may be left in flight, nothing more may follow. */
+  private endArtworkStream(): void {
+    if (this.legacyArtwork || !this.artworkStreamConfigs) return;
+    this.cancelArtworkInFlight();
+    this.artworkQueue.clear();
+    this.artworkStreamConfigs = null;
+  }
+
+  /** Run queued artwork transfers one at a time until the queue is empty. */
+  private async pumpArtwork(): Promise<void> {
+    if (this.artworkPumping) return;
+    this.artworkPumping = true;
+    try {
+      while (this.artworkQueue.size && this.artworkStreamConfigs && this.ws.readyState === WebSocket.OPEN) {
+        const [channel, image] = this.artworkQueue.entries().next().value as [number, Buffer];
+        this.artworkQueue.delete(channel);
+        this.sendBinary(packArtworkAnnounce(channel, serverNowUs(), image.length));
+        if (!image.length) continue; // A clear completes with its announce.
+        const transfer = { channel, cancelled: false };
+        this.artworkInFlight = transfer;
+        for (const part of packArtworkParts(channel, image)) {
+          // Pace the parts behind whatever else the socket carries (audio first).
+          await this.waitForArtworkDrain();
+          if (transfer.cancelled || this.ws.readyState !== WebSocket.OPEN) break;
+          this.sendBinary(part);
+        }
+        if (this.artworkInFlight === transfer) this.artworkInFlight = null;
+      }
+    } finally {
+      this.artworkPumping = false;
+    }
+  }
+
+  private async waitForArtworkDrain(): Promise<void> {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    while (this.ws.readyState === WebSocket.OPEN && this.ws.bufferedAmount > ARTWORK_DRAIN_BYTES) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    }
   }
 
   /** Announce a legacy `visualizer@_draft_r1` stream (batched DATA blob wire). */

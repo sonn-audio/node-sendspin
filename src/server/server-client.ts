@@ -267,7 +267,6 @@ export class ServerClient extends EventEmitter {
     this.activeRoles = activeRoles;
 
     const playerSupport = (payload as any)['player@v1_support'] ?? (payload as any).player_support ?? null;
-    const artworkSupport = (payload as any)['artwork@v1_support'] ?? (payload as any).artwork_support ?? null;
     const visualizerSupport =
       (payload as any)['visualizer@_draft_r1_support'] ??
       (payload as any)['visualizer@v1_support'] ??
@@ -277,10 +276,8 @@ export class ServerClient extends EventEmitter {
       this.closeWithReason('missing player support');
       return;
     }
-    if (this.activeRoles.includes(Roles.ARTWORK) && !artworkSupport) {
-      this.closeWithReason('missing artwork support');
-      return;
-    }
+    // `artwork@v1_support` left the hello in 1.0.0-rc1 (#195) and `source@v1_support`
+    // after it (#335): neither is required to activate the role.
     if (this.activeRoles.includes(Roles.VISUALIZER) && !visualizerSupport) {
       this.closeWithReason('missing visualizer support');
       return;
