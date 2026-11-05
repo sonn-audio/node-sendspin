@@ -117,6 +117,7 @@ const KNOWN_CLIENT_MESSAGE_TYPES = new Set([
   'client-stream/start',
   'client_stream/start',
   'stream/request-format',
+  'client/leave',
 ]);
 
 const DEFAULT_SERVER_INFO: SendspinServerInfo = { serverId: 'server', name: 'Sendspin Server' };
@@ -306,6 +307,12 @@ export interface SendspinSessionHooks {
    * images for them have to be re-encoded at the new size and sent again.
    */
   onArtworkChannelsChanged?: (session: SendspinSession, channels: SendspinArtworkChannel[]) => void;
+  /**
+   * The client sent `client/leave` (1.0.0-rc1, #209): take it out of its group into
+   * a stopped solo group. Without this hook the session reports the leave as an
+   * `external_source` then `synchronized` player state, the pre-rc1 spelling.
+   */
+  onLeave?: (session: SendspinSession) => void;
   onIdentified?: (session: SendspinSession, req: IncomingMessage | null) => void;
   onDisconnected?: (session: SendspinSession) => void;
   onFormatChanged?: (session: SendspinSession, format: PlayerFormat) => void;
@@ -755,7 +762,7 @@ export class SendspinSession {
     const type: string = (msg as any).type;
     let payload: unknown = (msg as any).payload;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      if (payload === undefined && (type === 'client_stream/end' || type === 'client-stream/end')) {
+      if (payload === undefined && (type === 'client_stream/end' || type === 'client-stream/end' || type === 'client/leave')) {
         // Older sources send this one without a payload; the reference tolerates it.
         this.flagNoncompliance(`sent ${type} without a payload object`);
         payload = {};
@@ -838,6 +845,9 @@ export class SendspinSession {
         break;
       case 'stream/request-format':
         this.handleStreamRequestFormat(payload as StreamRequestFormatPayload);
+        break;
+      case 'client/leave':
+        this.handleClientLeave();
         break;
       default:
         break;
@@ -1548,6 +1558,33 @@ export class SendspinSession {
     } catch {
       /* ignore */
     }
+  }
+
+  /**
+   * The client left its group (1.0.0-rc1, #209).
+   *
+   * The server treats it like the client becoming unavailable: it ends up alone in
+   * a stopped group and rejoins only through `switch`; unlike unavailability, a
+   * leave ends no stream by itself (spec main #316). Grouping is the host's, so it
+   * is told through `onLeave`. A host without that hook still hears it the way the
+   * pre-rc1 spec spelled a leave, as an `available` flap: an `external_source`
+   * player state followed by a `synchronized` one.
+   */
+  private handleClientLeave(): void {
+    if (this.hooks.onLeave) {
+      this.hooks.onLeave(this);
+      return;
+    }
+    const base = {
+      clientId: this.clientId,
+      roles: [...this.roles],
+      staticDelayMs: this.staticDelayMs,
+      outputDelayMs: this.staticDelayMs,
+      requiredLeadTimeMs: this.requiredLeadTimeMs,
+      minBufferMs: this.minBufferMs,
+    };
+    this.hooks.onPlayerState?.(this, { ...base, available: false, state: ClientStateType.EXTERNAL_SOURCE });
+    this.hooks.onPlayerState?.(this, { ...base, available: true, state: ClientStateType.SYNCHRONIZED });
   }
 
   /**
