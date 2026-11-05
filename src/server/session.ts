@@ -69,6 +69,7 @@ import {
   isUndefinedField,
 } from '../types.js';
 import { serverNowUs } from './clock.js';
+import { PlayerBufferTracker } from './buffer-tracker.js';
 import { unnameableMediaCommands } from './peer-compat.js';
 import {
   beginServerHandshake,
@@ -178,6 +179,12 @@ export type SendspinConnectionMeta = {
 export interface SendspinPcmFrame {
   data: Buffer;
   timestampUs?: number;
+  /**
+   * How long the chunk plays, in microseconds. Needed for buffer accounting
+   * ({@link SendspinSession.getPlayerBufferedBytes}); derived from the stream
+   * format for PCM, so only an encoded (FLAC, Opus) chunk has to state it.
+   */
+  durationUs?: number;
 }
 
 export interface PlayerFormat {
@@ -382,6 +389,8 @@ export class SendspinSession {
   private statePlayerCommands: string[] | null = null;
   /** A `client/state` carrying the player object has arrived; no player command may precede it. */
   private playerStateReceived = false;
+  /** What the player holds against its `buffer_capacity`, counted as rc1 defines it (#288). */
+  private readonly playerBuffer = new PlayerBufferTracker();
   /** Stream starts asked for while rc1 forbade them, flushed once a client/state allows them. */
   private readonly pendingStarts = new Set<StreamFamily>();
   /** The visualizer config of a pending visualizer start. */
@@ -1325,6 +1334,7 @@ export class SendspinSession {
     }
     if (delay !== undefined && Number.isFinite(delay)) {
       this.staticDelayMs = clampInt(delay, 0, 5000);
+      this.playerBuffer.outputDelayUs = this.staticDelayMs * 1000;
     }
     if (typeof player.required_lead_time_ms === 'number' && Number.isFinite(player.required_lead_time_ms)) {
       this.requiredLeadTimeMs = clampInt(player.required_lead_time_ms, 0, 30000);
@@ -1755,6 +1765,7 @@ export class SendspinSession {
       };
       const message: StreamClearMessage = { type: 'stream/clear', payload };
       this.streamGeneration += 1;
+      if (!roles || roles.some((role) => String(role).split('@')[0] === 'player')) this.playerBuffer.reset();
       this.sendJson(message);
       return;
     }
@@ -1762,6 +1773,7 @@ export class SendspinSession {
     if (!targets.length) return;
     if (targets.includes('player')) {
       this.streamGeneration += 1;
+      this.playerBuffer.reset();
     }
     this.sendJson({
       type: 'stream/clear',
@@ -1790,6 +1802,7 @@ export class SendspinSession {
       const message: StreamEndMessage = { type: 'stream/end', payload };
       this.activeStreams.clear();
       this.streamGeneration += 1;
+      this.playerBuffer.reset();
       this.sendJson(message);
       return;
     }
@@ -1814,6 +1827,7 @@ export class SendspinSession {
     }
     if (targets.includes('player')) {
       this.streamGeneration += 1;
+      this.playerBuffer.reset();
     }
     // rc1 removed `server_transmitted` from stream/end (#167).
     this.sendJson({ type: 'stream/end', payload: roles ? { roles: targets } : {} });
@@ -1874,14 +1888,25 @@ export class SendspinSession {
     this.ensureStreamStarted();
     // rc1: "Servers MUST NOT send audio messages outside an active player stream."
     if (!this.legacyWire && !this.activeStream) return;
+    const durationUs = frame.durationUs ?? this.pcmDurationUs(frame.data.length);
+    let builtTs = 0;
     const build = (): Buffer => {
       const ts = frame.timestampUs ?? serverNowUs();
+      builtTs = ts;
       const header = this.legacyWire
         ? packBinaryHeaderRaw(BinaryMessageType.AUDIO_CHUNK, ts)
         : packPlayerAudioHeader(ts);
       return Buffer.concat([header, frame.data]);
     };
     const options = { stampSendAhead: !this.legacyWire };
+    const transmit = (): void => {
+      const message = build();
+      this.sendBinary(message, options);
+      if (durationUs !== undefined) {
+        // Counted from transmission, the whole message (header included).
+        this.playerBuffer.register(builtTs, durationUs, message.length);
+      }
+    };
     const buffered = this.ws.bufferedAmount;
     if (buffered > this.maxBufferedSend) {
       const generation = this.streamGeneration;
@@ -1889,11 +1914,41 @@ export class SendspinSession {
         // Skip if the socket closed or the stream was cleared/ended while this
         // frame waited — otherwise a stale pre-seek frame would jump the queue.
         if (this.ws.readyState !== WebSocket.OPEN || this.streamGeneration !== generation) return;
-        this.sendBinary(build(), options);
+        transmit();
       }, 5);
       return;
     }
-    this.sendBinary(build(), options);
+    transmit();
+  }
+
+  /** Playing time of `bytes` of PCM in the current stream format, or undefined for another codec. */
+  private pcmDurationUs(bytes: number): number | undefined {
+    const { codec, sampleRate, channels, bitDepth } = this.streamFormat;
+    if (codec !== AudioCodec.PCM || !sampleRate || !channels || !bitDepth) return undefined;
+    const frameBytes = channels * Math.ceil(bitDepth / 8);
+    return Math.round((bytes / frameBytes / sampleRate) * 1_000_000);
+  }
+
+  /**
+   * Bytes of audio the player holds against its `buffer_capacity` right now, under
+   * rc1's accounting (#288): each chunk's header and payload, from transmission
+   * until its end time minus the output delay, emptied by a player `stream/clear`
+   * or `stream/end`. Chunks of a codec other than PCM count only when the caller
+   * gave their `durationUs`.
+   */
+  getPlayerBufferedBytes(): number {
+    return this.playerBuffer.bufferedBytes(serverNowUs());
+  }
+
+  /**
+   * Microseconds until `bytes` more audio fit in the player's buffer: 0 when they
+   * fit now, Infinity when they never can, and 0 when the player declared no
+   * capacity. A server MUST NOT send a chunk that does not fit (rc1, #288).
+   */
+  timeUntilPlayerCapacityUs(bytes: number): number {
+    const capacity = this.getPlayerBufferCapacity();
+    if (!capacity) return 0;
+    return this.playerBuffer.timeUntilFreeUs(bytes, capacity, serverNowUs());
   }
 
   sendServerCommand(payload: ServerCommandPayload): void;

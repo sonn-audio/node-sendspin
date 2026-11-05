@@ -342,6 +342,16 @@ export class SendspinCore {
     return this.getSession(clientId)?.getAudioHeaderSize() ?? null;
   }
 
+  /** Bytes this client's player holds against its `buffer_capacity` (rc1 accounting), or null. */
+  getPlayerBufferedBytes(clientId: string): number | null {
+    return this.getSession(clientId)?.getPlayerBufferedBytes() ?? null;
+  }
+
+  /** Microseconds until `bytes` more audio fit in this client's player buffer, or null. */
+  timeUntilPlayerCapacityUs(clientId: string, bytes: number): number | null {
+    return this.getSession(clientId)?.timeUntilPlayerCapacityUs(bytes) ?? null;
+  }
+
   sendVisualizerStreamStart(clientId: string, config?: Record<string, any>): void {
     this.getSession(clientId)?.sendVisualizerStreamStart(config);
   }
