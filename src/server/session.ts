@@ -125,6 +125,9 @@ const clampU16 = (v: number): number => Math.max(0, Math.min(65535, Math.round(v
 const clampU8 = (v: number): number => Math.max(0, Math.min(255, Math.round(v)));
 const clampInt = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, Math.round(v)));
 
+const samePlayerFormat = (a: PlayerFormat, b: PlayerFormat): boolean =>
+  a.codec === b.codec && a.sampleRate === b.sampleRate && a.channels === b.channels && a.bitDepth === b.bitDepth;
+
 /** Metadata keys only a legacy peer reads there; rc1 carries them in the controller object (#81). */
 const METADATA_LEGACY_ONLY_KEYS = ['repeat', 'shuffle'];
 
@@ -343,6 +346,8 @@ export class SendspinSession {
   private statePlayerCommands: string[] | null = null;
   /** A `client/state` carrying the player object has arrived; no player command may precede it. */
   private playerStateReceived = false;
+  /** The format the player's latest `client/state` prefers (#195), or null for no preference. */
+  private playerPreferredFormat: PlayerFormat | null = null;
   /** Controller commands as last offered in `sendControllerState`, after per-peer filtering. */
   private offeredControllerCommands: ReadonlySet<string> | null = null;
   private warnedMissingVolume = false;
@@ -1126,6 +1131,7 @@ export class SendspinSession {
       } else if (!this.legacyWire) {
         this.flagNoncompliance('client/state player object has no supported_commands');
       }
+      this.applyPlayerFormatPreference(payload.player.format);
     }
     // After the role objects are read, so a consumer reacting to identification
     // already sees the player's timing and the commands it accepts.
@@ -1172,6 +1178,54 @@ export class SendspinSession {
       this.sourceState = payload.source.state ?? null;
       this.sourceSignal = payload.source.signal ?? null;
     }
+  }
+
+  /**
+   * Follow the format the player says it prefers in `client/state` (#195, #286).
+   *
+   * rc1 folded `stream/request-format` into the player object: `format` names one
+   * of its `supported_formats`, and absent means no preference. With a player
+   * stream active, a preference that changes the stream format is applied with a
+   * new `stream/start` and reported through `onFormatChanged` (which is what the
+   * old request did); with none active nothing starts, and the preference is used
+   * for the next stream and readable from {@link getPlayerPreferredFormat}.
+   */
+  private applyPlayerFormatPreference(raw: unknown): void {
+    if (raw === undefined || raw === null) {
+      this.playerPreferredFormat = null;
+      return;
+    }
+    const fmt = raw as Partial<SupportedAudioFormat>;
+    const codec = this.normalizeCodec(fmt.codec);
+    const preferred: PlayerFormat | null =
+      codec
+      && typeof fmt.sample_rate === 'number' && fmt.sample_rate > 0
+      && typeof fmt.channels === 'number' && fmt.channels > 0
+      && typeof fmt.bit_depth === 'number' && fmt.bit_depth > 0
+        ? { codec, sampleRate: fmt.sample_rate, channels: fmt.channels, bitDepth: fmt.bit_depth }
+        : null;
+    if (!preferred || !this.isDeclaredFormat(preferred)) {
+      this.flagNoncompliance("client/state player format is not one of the client's supported_formats");
+      return;
+    }
+    const previous = this.playerPreferredFormat;
+    this.playerPreferredFormat = preferred;
+    if (previous && samePlayerFormat(previous, preferred)) return;
+    const current = this.streamFormat;
+    if (samePlayerFormat(current, preferred)) return;
+    this.streamFormat = preferred;
+    if (this.activeStream) {
+      this.sendStreamFormat();
+      this.hooks.onFormatChanged?.(this, { ...this.streamFormat });
+    }
+  }
+
+  /**
+   * The format the player's latest `client/state` says it prefers, or null when it
+   * expressed none. Per rc1 the server SHOULD stream it whenever it can produce it.
+   */
+  getPlayerPreferredFormat(): PlayerFormat | null {
+    return this.playerPreferredFormat ? { ...this.playerPreferredFormat } : null;
   }
 
   /**
@@ -1398,6 +1452,10 @@ export class SendspinSession {
    * never asked for.
    */
   private handleStreamRequestFormat(payload: StreamRequestFormatPayload): void {
+    if (!this.legacyWire) {
+      // rc1 (#195) folded this into client/state; still honoured, as aiosendspin does.
+      this.flagNoncompliance('sent stream/request-format, superseded by client/state');
+    }
     if (payload.player && this.roles.includes(Roles.PLAYER)) {
       this.applyPlayerFormatRequest(payload.player);
       this.hooks.onFormatChanged?.(this, this.streamFormat);
