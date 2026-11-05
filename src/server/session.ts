@@ -96,7 +96,23 @@ import { NoiseTransport } from '../noise/wire.js';
 export interface SendspinSecurity {
   identity: Identity;
   pskProvider: PskProvider;
+  /**
+   * Whether the operator has approved this client for unpaired playback.
+   *
+   * pairing.md "Unpaired Access": a server MUST NOT declare `'playback'` or
+   * activate roles on an unpaired connection to a client its operator has not
+   * approved. Omitted means every client is approved, which is what a host that
+   * dials only the devices its user picked (sonn) amounts to.
+   */
+  isApprovedUnpaired?: (clientId: string) => boolean;
 }
+
+/**
+ * Why an encrypted session is held idle (no activities, no roles) instead of
+ * playing: the client admits no unpaired playback, the operator has not approved
+ * it, or it no longer holds the credential this server offered.
+ */
+export type SendspinPairingRequiredReason = 'unpaired_access_disabled' | 'not_approved' | 'credential_mismatch';
 
 /**
  * How this server names itself to clients.
@@ -349,6 +365,12 @@ export interface SendspinSessionHooks {
    */
   onArtworkChannelsChanged?: (session: SendspinSession, channels: SendspinArtworkChannel[]) => void;
   /**
+   * This encrypted session is held idle: it may not play until the device is
+   * paired or its unpaired access is enabled (or the operator approves it). The
+   * session stays open; see {@link SendspinSession.getPairingRequired}.
+   */
+  onPairingRequired?: (session: SendspinSession, reason: SendspinPairingRequiredReason) => void;
+  /**
    * The client sent `client/leave` (1.0.0-rc1, #209): take it out of its group into
    * a stopped solo group. Without this hook the session reports the leave as an
    * `external_source` then `synchronized` player state, the pre-rc1 spelling.
@@ -469,6 +491,14 @@ export class SendspinSession {
   private security: SendspinSecurity | null = null;
   private authenticatedClientId: string | null = null;
   private pskCategory: PskCategory | null = null;
+  /** The handshake only verified against the Sentinel after naming another PSK (Sentinel Fallback). */
+  private credentialMismatch = false;
+  /** Why this session is held idle, or null when it may play. */
+  private pairingRequired: SendspinPairingRequiredReason | null = null;
+  /** The roles negotiated from the hello, whether or not they could be activated. */
+  private negotiatedRoles: RoleName[] = [];
+  /** Activities declared in the last `server/activate`. */
+  private declaredActivities: Array<'playback'> = [];
   private readonly serverName: string;
   private readonly sourceCodecs: AudioCodec[] | null;
   /** A source `start` asked for before rc1 allowed it, sent once a `client/state` does. */
@@ -997,6 +1027,7 @@ export class SendspinSession {
     // string it asked us to believe, so the hello must not be allowed to change it.
     this.authenticatedClientId = result.clientId;
     this.pskCategory = result.psk.category;
+    this.credentialMismatch = result.credentialMismatch === true;
     this.clientId = result.clientId;
     /*
      * Encryption reverses the hello order: the server greets first, unprompted.
@@ -1221,6 +1252,15 @@ export class SendspinSession {
       this.legacyVisualizer = ['types', 'rate_max', 'spectrum'].some((key) => key in visualizerSupport);
       this.visualizerSupport = this.parseVisualizerSupport(visualizerSupport);
     }
+    this.negotiatedRoles = [...this.roles];
+    if (encrypted) {
+      this.pairingRequired = this.pairingRequirement(payload?.unpaired_access);
+      if (this.pairingRequired) {
+        // pairing.md: no roles and no 'playback' on such a session. It stays open
+        // and idle, as aiosendspin's does, so the device can be paired on it.
+        this.roles = [];
+      }
+    }
     /*
      * Hold `onIdentified` for the initial `client/state`.
      *
@@ -1233,6 +1273,9 @@ export class SendspinSession {
     this.applyPreferredStreamFormat();
     this.ready = true;
     this.sendServerHello();
+    if (this.pairingRequired) {
+      this.hooks.onPairingRequired?.(this, this.pairingRequired);
+    }
     this.startInitialStateTimeout();
     const defaultGroup = this.getDefaultGroupInfo();
     this.sendGroupUpdate(PlaybackStateType.STOPPED, defaultGroup.groupId, defaultGroup.groupName);
@@ -1819,13 +1862,65 @@ export class SendspinSession {
    * implemented, so admission rests entirely on the Sentinel PSK.
    */
   private sendServerActivate(): void {
+    this.declaredActivities = this.pairingRequired ? [] : ['playback'];
     this.sendJson({
       type: 'server/activate',
       payload: {
-        activities: ['playback'],
+        activities: this.declaredActivities,
         active_roles: this.roles.map((r) => r as any),
       },
     });
+  }
+
+  /**
+   * Whether this encrypted session must be held idle, and why.
+   *
+   * A long-term PSK admits playback outright. Anything else is an unpaired
+   * session (pairing.md "Unpaired Access"), which may play only when the client
+   * says it admits unpaired access and the operator approved it; offering
+   * `'playback'` or roles otherwise just gets a `client/goodbye`
+   * `pairing_required`. A session that fell back to the Sentinel carries nothing
+   * while this server keeps the credential the client lost (connection.md).
+   * This mirrors aiosendspin 10.3's `_playback_capable`. A legacy client that
+   * predates the `unpaired_access` field keeps today's admission.
+   */
+  private pairingRequirement(unpairedAccess: unknown): SendspinPairingRequiredReason | null {
+    const declared =
+      !!unpairedAccess && typeof unpairedAccess === 'object'
+      && typeof (unpairedAccess as { enabled?: unknown }).enabled === 'boolean';
+    if (!declared) {
+      this.flagNoncompliance('client/hello unpaired_access is missing or has no enabled flag');
+    }
+    if (this.credentialMismatch) return 'credential_mismatch';
+    if (this.pskCategory === PskCategory.LONG_TERM) return null;
+    if (!(this.unpairedAccess || (!declared && this.legacyWire))) return 'unpaired_access_disabled';
+    const approved = this.clientId ? (this.security?.isApprovedUnpaired?.(this.clientId) ?? true) : true;
+    return approved ? null : 'not_approved';
+  }
+
+  /**
+   * Why this encrypted session is held idle (no roles, no `'playback'`), or null
+   * when it may play. A host shows it as "pairing required" or "enable unpaired
+   * access on the device"; the roles the client offered are in
+   * {@link getNegotiatedRoles}.
+   */
+  getPairingRequired(): SendspinPairingRequiredReason | null {
+    return this.pairingRequired;
+  }
+
+  /** Whether the handshake fell back to the Sentinel: the client lost the credential we hold. */
+  isCredentialMismatch(): boolean {
+    return this.credentialMismatch;
+  }
+
+  /** The roles negotiated from the hello, including those held back on an idle session. */
+  getNegotiatedRoles(): RoleName[] {
+    return [...this.negotiatedRoles];
+  }
+
+  /** The activities declared in the last `server/activate`; empty when not encrypted. */
+  getActivities(): string[] {
+    return [...this.declaredActivities];
   }
 
   sendStreamStart(format?: Partial<PlayerFormat>): void {

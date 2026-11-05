@@ -78,10 +78,15 @@ export class SendspinCore {
    * PSK — encrypted against a passive listener, authenticating nothing, which is
    * what unpaired playback means.
    */
-  enableEncryption(identity: Identity, pskProvider?: PskProvider): void {
+  enableEncryption(
+    identity: Identity,
+    pskProvider?: PskProvider,
+    options: { isApprovedUnpaired?: (clientId: string) => boolean } = {},
+  ): void {
     this.security = {
       identity,
       pskProvider: pskProvider ?? (() => SENTINEL_RESOLVED),
+      ...(options.isApprovedUnpaired ? { isApprovedUnpaired: options.isApprovedUnpaired } : {}),
     };
     this.serverInfo = { ...this.serverInfo, serverId: identity.peerId };
   }
@@ -294,6 +299,14 @@ export class SendspinCore {
 
   sendStreamEnd(clientId: string, roles?: RoleName[]): void {
     this.getSession(clientId)?.sendStreamEnd(roles);
+  }
+
+  /**
+   * Why this client's encrypted session is held idle ("pairing required"), or null
+   * when it may play or is not connected. See `SendspinSession.getPairingRequired`.
+   */
+  getPairingRequired(clientId: string): ReturnType<SendspinSession['getPairingRequired']> {
+    return this.getSession(clientId)?.getPairingRequired() ?? null;
   }
 
   /** End only the player and visualizer streams, keeping the artwork up: a pause (spec #346). */
