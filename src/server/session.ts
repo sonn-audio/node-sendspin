@@ -75,7 +75,9 @@ import { unnameableMediaCommands } from './peer-compat.js';
 import {
   beginServerHandshake,
   HandshakeAbortedError,
+  InitRejectedError,
   isClientInit,
+  serverErrorFrame,
   PskCategory,
   type HandshakeStep1,
   type PskProvider,
@@ -768,7 +770,29 @@ export class SendspinSession {
       void this.startHandshake(text);
       return;
     }
+    if (!this.ready && this.security && !this.isTransitionOpening(text)) {
+      // Not client/init, nor a transition-mode client/hello: a malformed init.
+      this.rejectInit('malformed', 'first frame is neither client/init nor client/hello');
+      return;
+    }
     this.dispatchText(text);
+  }
+
+  /** Whether a pre-hello cleartext frame belongs to a transition-mode (unencrypted) client. */
+  private isTransitionOpening(text: string): boolean {
+    try {
+      const type = (JSON.parse(text) as { type?: unknown } | null)?.type;
+      return type === 'client/hello' || type === 'client/goodbye';
+    } catch {
+      return false;
+    }
+  }
+
+  /** Answer an unacceptable `client/init` with `server/error`, then close. */
+  private rejectInit(reason: 'unsupported_version' | 'unsupported_suite' | 'malformed', detail: string): void {
+    this.flagNoncompliance(`client/init rejected (${reason}): ${detail}`);
+    this.sendRawText(serverErrorFrame(reason));
+    this.closeWith(1008, reason);
   }
 
   /**
@@ -902,8 +926,13 @@ export class SendspinSession {
         pskProvider: this.security.pskProvider,
       });
     } catch (error) {
-      // The spec has the server close silently on a failed handshake, so no
-      // application-level error is sent back.
+      if (error instanceof InitRejectedError) {
+        // A client/init we cannot accept is answered with server/error in place
+        // of server/init (connection.md "Failure Handling", #265), then closed.
+        this.rejectInit(error.reason, error.message);
+        return;
+      }
+      // Anything later is a silent failure: closed without a word.
       this.closeWith(1008, error instanceof HandshakeAbortedError ? error.message : 'handshake failed');
       return;
     }
@@ -963,6 +992,11 @@ export class SendspinSession {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
     if (this.noisePhase === 'encrypted') {
       this.handleEncryptedFrame(buf);
+      return;
+    }
+    if (this.noisePhase === 'plaintext' && !this.ready && this.security) {
+      // client/init is a TEXT frame; a BINARY first frame is a malformed init.
+      this.rejectInit('malformed', 'first frame is BINARY');
       return;
     }
     this.handleAppBinary(buf);

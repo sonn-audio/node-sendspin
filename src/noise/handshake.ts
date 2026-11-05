@@ -32,6 +32,67 @@ import { NoiseTransport } from './wire.js';
 /** Raised when the handshake cannot complete. The caller closes the socket silently. */
 export class HandshakeAbortedError extends Error {}
 
+/** The `reason` of a `server/error`, which answers a `client/init` the server cannot accept. */
+export type InitRejectReason = 'unsupported_version' | 'unsupported_suite' | 'malformed';
+
+/**
+ * A `client/init` this server cannot accept. Unlike a silent failure, the server
+ * answers it with `server/error {reason}` in place of `server/init`, then closes
+ * (connection.md "Failure Handling", #265).
+ */
+export class InitRejectedError extends HandshakeAbortedError {
+  constructor(readonly reason: InitRejectReason, message: string) {
+    super(message);
+  }
+}
+
+/** The `server/error` frame for `reason`, sent as cleartext TEXT. */
+export function serverErrorFrame(reason: InitRejectReason): string {
+  return JSON.stringify({ type: 'server/error', payload: { reason } });
+}
+
+/**
+ * Validate a `client/init` in the spec's order (envelope, version, suite, then the
+ * remaining fields), so the first failure decides the `server/error` reason, as
+ * aiosendspin's `_parse_client_init` does. A version that is not an integer is
+ * malformed; an integer other than 1 is unsupported.
+ */
+function parseClientInit(text: string): { clientId: string; suite: NoiseCipherSuite; clientStaticPub: Buffer } {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(text);
+  } catch {
+    throw new InitRejectedError('malformed', 'malformed client/init: not JSON');
+  }
+  const envelope = decoded as { type?: unknown; payload?: unknown } | null;
+  const payload = envelope && typeof envelope === 'object' ? envelope.payload : undefined;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || envelope?.type !== 'client/init') {
+    throw new InitRejectedError('malformed', 'malformed client/init: not a client/init envelope');
+  }
+  const fields = payload as Record<string, unknown>;
+  if (typeof fields.version !== 'number' || !Number.isInteger(fields.version)) {
+    throw new InitRejectedError('malformed', `malformed client/init version ${String(fields.version)}`);
+  }
+  if (fields.version !== NOISE_PROTOCOL_VERSION) {
+    throw new InitRejectedError('unsupported_version', `unsupported protocol version ${fields.version}`);
+  }
+  if (typeof fields.suite !== 'string') {
+    throw new InitRejectedError('malformed', 'malformed client/init suite');
+  }
+  if (!SUPPORTED_SUITES.includes(fields.suite as NoiseCipherSuite)) {
+    throw new InitRejectedError('unsupported_suite', `unsupported suite ${fields.suite}`);
+  }
+  if (typeof fields.client_id !== 'string') {
+    throw new InitRejectedError('malformed', 'malformed client/init client_id');
+  }
+  let clientStaticPub: Buffer;
+  try {
+    clientStaticPub = peerIdToPublicKey(fields.client_id, 'client_id');
+  } catch (error) {
+    throw new InitRejectedError('malformed', (error as Error)?.message ?? 'malformed client/init client_id');
+  }
+  return { clientId: fields.client_id, suite: fields.suite as NoiseCipherSuite, clientStaticPub };
+}
 
 /** How a connection was admitted, which is what its trust ultimately rests on. */
 export enum PskCategory {
@@ -145,20 +206,7 @@ export async function beginServerHandshake(options: {
   pskProvider: PskProvider;
 }): Promise<HandshakeStep1> {
   const { clientInitText, identity, pskProvider } = options;
-  const init = parseJson(clientInitText, 'client/init');
-  if (init.type !== 'client/init') {
-    throw new HandshakeAbortedError(`expected client/init, got ${String(init.type)}`);
-  }
-  const payload = (init.payload ?? {}) as Record<string, any>;
-  if (payload.version !== NOISE_PROTOCOL_VERSION) {
-    throw new HandshakeAbortedError(`unsupported protocol version ${String(payload.version)}`);
-  }
-  const suite = payload.suite as NoiseCipherSuite;
-  if (!SUPPORTED_SUITES.includes(suite)) {
-    throw new HandshakeAbortedError(`unsupported suite ${String(payload.suite)}`);
-  }
-  const clientId = typeof payload.client_id === 'string' ? payload.client_id : '';
-  const clientStaticPub = peerIdToPublicKey(clientId, 'client_id');
+  const { clientId, suite, clientStaticPub } = parseClientInit(clientInitText);
 
   // Resolve the PSK and build message 1 before sending anything, so a client we
   // will not admit is dropped without ever seeing server/init.
