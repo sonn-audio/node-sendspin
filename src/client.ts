@@ -20,6 +20,7 @@ import {
   ClientStateArtworkChannel,
   ClientStateMessage,
   ClientStatePayload,
+  ClientStateVisualizer,
   ClientTimeMessage,
   ClientTimePayload,
   ClientStateType,
@@ -118,6 +119,17 @@ function malformedArtworkMessage(payload: Buffer): string | null {
   return null;
 }
 
+/** The visualizer config a caller put on the (pre-rc1 shaped) hello support object, if any. */
+function visualizerStateFrom(support: ClientHelloVisualizerSupport | undefined): ClientStateVisualizer | undefined {
+  const legacy = support as (ClientHelloVisualizerSupport & Partial<ClientStateVisualizer>) | undefined;
+  if (!legacy || !Array.isArray(legacy.types)) return undefined;
+  return {
+    types: legacy.types,
+    rate_max: typeof legacy.rate_max === 'number' && legacy.rate_max > 0 ? legacy.rate_max : 30,
+    ...(legacy.spectrum ? { spectrum: legacy.spectrum } : {}),
+  };
+}
+
 /** A pre-rc1 hello artwork channel as an rc1 `client/state` channel. */
 function artworkStateChannel(channel: ArtworkChannel): ClientStateArtworkChannel {
   if (channel.source === ArtworkSource.NONE) return { source: 'none' };
@@ -171,6 +183,13 @@ export interface SendspinClientOptions {
   /** Artwork channels as rc1 `client/state` declares them (#195); a pre-rc1 hello gets them derived. */
   artworkState?: ClientStateArtwork;
   visualizerSupport?: ClientHelloVisualizerSupport;
+  /**
+   * The visualization wanted, which an rc1 server reads from `client/state` (#195).
+   * Left unset, it is taken from `types`/`rate_max`/`spectrum` on
+   * `visualizerSupport` if the caller put them there, else nothing is requested.
+   * A pre-rc1 server gets these fields in the hello's support object instead.
+   */
+  visualizerState?: ClientStateVisualizer;
   sourceSupport?: ClientHelloSourceSupport;
   /** @deprecated Pre-rc1 name of {@link outputDelayMs}; used when that is unset. */
   staticDelayMs?: number;
@@ -255,6 +274,8 @@ export class SendspinClient {
   private artworkShown = new Set<number>();
   private artworkCallbacks = new Set<ArtworkCallback>();
   private readonly visualizerSupport?: ClientHelloVisualizerSupport;
+  private visualizerState?: ClientStateVisualizer;
+  private visualizerStreamActive = false;
   private readonly sourceSupport?: ClientHelloSourceSupport;
 
   private ws?: WebSocket;
@@ -334,6 +355,7 @@ export class SendspinClient {
     this.artworkChannels = options.artworkState?.channels.map((channel) => ({ ...channel }))
       ?? (options.artworkSupport?.channels ?? []).map(artworkStateChannel);
     this.visualizerSupport = options.visualizerSupport;
+    this.visualizerState = options.visualizerState ?? visualizerStateFrom(options.visualizerSupport);
     this.sourceSupport = options.sourceSupport;
     this.initialVolume = options.initialVolume ?? 100;
     this.initialMuted = options.initialMuted ?? false;
@@ -582,6 +604,20 @@ export class SendspinClient {
     await this.sendFullState();
   }
 
+  /**
+   * Change the visualization wanted (rc1 `client/state`, #195). The server
+   * answers with a new visualizer `stream/start` when the stream configuration
+   * changes. A pre-rc1 server cannot be told after the hello.
+   */
+  async setVisualizerState(state: ClientStateVisualizer): Promise<void> {
+    if (state.types.includes('spectrum') && !state.spectrum) {
+      throw new Error('a visualizer state requesting spectrum needs a spectrum config');
+    }
+    this.visualizerState = { ...state };
+    if (this.legacyWire || !this.initialStateSent || !this.isConnected) return;
+    await this.sendFullState();
+  }
+
   /** Report availability: `false` while something else uses the output (an HDMI input, local playback). */
   async sendAvailable(available: boolean): Promise<void> {
     if (!this.isConnected) throw new Error('Client is not connected');
@@ -614,6 +650,10 @@ export class SendspinClient {
     const payload: ClientStatePayload = { available: this.available };
     if (this.isRoleActive('player')) payload.player = this.fullPlayerState();
     if (this.isRoleActive('artwork')) payload.artwork = { channels: this.artworkChannels.map((c) => ({ ...c })) };
+    // Only visualizer@v1 has the object; the draft wire is configured in its hello.
+    if (this.activeRoles.includes(Roles.VISUALIZER)) {
+      payload.visualizer = this.visualizerState ?? { types: [], rate_max: 30 };
+    }
     return payload;
   }
 
@@ -972,13 +1012,21 @@ export class SendspinClient {
       // `Roles.VISUALIZER` is `visualizer@v1`, so its support object belongs under the
       // versioned key; the draft key would have the server parse it as the other wire.
       ['visualizer@v1_support']: this.roles.includes(Roles.VISUALIZER)
-        ? this.visualizerSupport
+        ? this.legacyVisualizerSupport()
         : undefined,
       ['visualizer@_draft_r1_support']: this.roles.includes(Roles.VISUALIZER_DRAFT_R1)
         ? this.visualizerSupport
         : undefined,
       ['source@v1_support']: this.roles.includes(Roles.SOURCE) ? this.sourceSupport : undefined,
     } as ClientHelloPayload;
+  }
+
+  /** A pre-rc1 hello carries the visualizer config in its support object; add `visualizerState` there. */
+  private legacyVisualizerSupport(): ClientHelloVisualizerSupport | undefined {
+    if (!this.visualizerSupport) return undefined;
+    // Exactly as given when nothing beyond it was configured.
+    if (!this.visualizerState || 'types' in this.visualizerSupport) return this.visualizerSupport;
+    return { ...this.visualizerSupport, ...this.visualizerState } as ClientHelloVisualizerSupport;
   }
 
   /** The hello artwork object for a pre-rc1 server: as given, or derived from `artworkState`. */
@@ -1307,8 +1355,13 @@ export class SendspinClient {
   }
 
   private async handleStreamStart(message: StreamStartMessage): Promise<void> {
-    const { player, artwork } = message.payload;
+    const { player, artwork, visualizer } = message.payload;
     let started = false;
+
+    if (visualizer) {
+      started ||= !this.visualizerStreamActive;
+      this.visualizerStreamActive = true;
+    }
 
     if (artwork) {
       // A new configuration replaces the stream's; a transfer under the old one is dropped.
@@ -1357,6 +1410,9 @@ export class SendspinClient {
       this.streamActive = false;
       this.currentPlayer = undefined;
       this.currentAudioFormat = undefined;
+    }
+    if (!families || families.includes('visualizer')) {
+      this.visualizerStreamActive = false;
     }
     if (!families || families.includes('artwork')) {
       // rc1: on an artwork stream/end the client clears its images and drops pending ones.
@@ -1552,6 +1608,7 @@ export class SendspinClient {
     this.streamActive = false;
     this.currentAudioFormat = undefined;
     this.currentPlayer = undefined;
+    this.visualizerStreamActive = false;
     this.artworkStreamActive = false;
     this.artworkPending.clear();
     this.artworkInFlight = null;

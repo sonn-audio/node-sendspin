@@ -527,6 +527,16 @@ export interface ClientStatePayload {
   source?: SourceStatePayload;
   /** The artwork channels the client wants (1.0.0-rc1, #195); replaces the hello support object. */
   artwork?: ClientStateArtwork;
+  /** The visualization the client wants (1.0.0-rc1, #195); replaces the hello's types/rate_max/spectrum. */
+  visualizer?: ClientStateVisualizer;
+}
+
+/** `client/state` visualizer object. `spectrum` is required when `types` includes `spectrum`. */
+export interface ClientStateVisualizer {
+  types: VisualizerType[];
+  /** Positive: frames per second per periodic type. */
+  rate_max: number;
+  spectrum?: VisualizerSpectrumConfig;
 }
 
 /** One channel of a `client/state` artwork object. `format`/`width`/`height` are required unless `source` is `none`. */
