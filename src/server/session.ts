@@ -61,6 +61,7 @@ import {
   StreamStartPayload,
   StreamStartPlayer,
   SourceClientCommand,
+  SourceCommand,
   STREAM_CLEAR_ROLE_FAMILIES,
   STREAM_END_ROLE_FAMILIES,
   TrustLevel,
@@ -106,6 +107,15 @@ export interface SendspinSecurity {
 export interface SendspinServerInfo {
   serverId: string;
   name: string;
+  /**
+   * Codecs this server accepts in a source's `client-stream/start`, announced as
+   * `source@v1_support.supported_codecs` in the encrypted `server/hello` (rc1
+   * source role: "required if the server supports the source@v1 role"). `flac`
+   * and `pcm` are always added, as the spec requires; list `opus` only if you can
+   * decode it. Pass `[]` for just those two. Left unset, nothing is announced, as
+   * before: an rc1 source then falls back to `flac` or `pcm` by itself.
+   */
+  sourceCodecs?: AudioCodec[];
 }
 
 /** Client-to-server types this session acts on; one of these without a payload object is malformed. */
@@ -300,6 +310,12 @@ export interface SendspinSessionHooks {
    * consumer can stand up its ingest with the real format instead of guessing.
    */
   onSourceStreamStart?: (session: SendspinSession, format: SendspinSourceStreamFormat) => void;
+  /**
+   * A source's `signal` changed (or was first reported, or reported again after it
+   * came back available): `present` means it has audio to offer, a cue to send
+   * `start`; `absent` a cue to send `stop`. rc1 sources send no `state`.
+   */
+  onSourceSignalChanged?: (session: SendspinSession, signal: SourceSignalType) => void;
   /** A source client ended its input stream via `client_stream/end`. */
   onSourceStreamEnd?: (session: SendspinSession) => void;
   /**
@@ -436,6 +452,11 @@ export class SendspinSession {
   private authenticatedClientId: string | null = null;
   private pskCategory: PskCategory | null = null;
   private readonly serverName: string;
+  private readonly sourceCodecs: AudioCodec[] | null;
+  /** A source `start` asked for before rc1 allowed it, sent once a `client/state` does. */
+  private pendingSourceStart: NonNullable<ServerCommandPayload['source']> | null = null;
+  /** The source object of a `client/state` has arrived; no `start` may precede it. */
+  private sourceStateReceived = false;
   private readonly serverId: string;
 
   private hooks: SendspinSessionHooks = {};
@@ -484,6 +505,9 @@ export class SendspinSession {
     this.hooks = hooks;
     this.security = security;
     this.serverName = serverInfo.name;
+    this.sourceCodecs = serverInfo.sourceCodecs
+      ? [...new Set<AudioCodec>([AudioCodec.PCM, AudioCodec.FLAC, ...serverInfo.sourceCodecs])]
+      : null;
     // Under encryption the identity's public key *is* the server_id, so prefer it
     // over anything configured — the two must not be able to disagree.
     this.serverId = security ? security.identity.peerId : serverInfo.serverId;
@@ -844,13 +868,13 @@ export class SendspinSession {
         this.handleClientStreamStart(payload as ClientStreamStartMessage['payload']);
         break;
       case 'client-stream/end':
-        this.handleClientStreamEnd();
+        this.handleClientStreamEnd(payload);
         break;
       case 'client_stream/end':
         if (!this.legacyWire) {
           this.flagNoncompliance('sent client_stream/end, superseded by client-stream/end');
         }
-        this.handleClientStreamEnd();
+        this.handleClientStreamEnd(payload);
         break;
       case 'stream/request-format':
         this.handleStreamRequestFormat(payload as StreamRequestFormatPayload);
@@ -920,7 +944,19 @@ export class SendspinSession {
      * handshake then proved — so there is nothing left for the server to learn
      * before it can name itself.
      */
-    this.sendJson({ type: 'server/hello', payload: { name: this.serverName } });
+    /*
+     * rc1's source role has the server name the codecs it accepts here, when the
+     * host configured them. It goes out before the client says what it is; a
+     * client without the role ignores it, as it does any support object it does
+     * not use.
+     */
+    this.sendJson({
+      type: 'server/hello',
+      payload: {
+        name: this.serverName,
+        ...(this.sourceCodecs ? { 'source@v1_support': { supported_codecs: this.sourceCodecs } } : {}),
+      },
+    });
   }
 
   handleBinary(data: WebSocket.RawData): void {
@@ -1246,20 +1282,33 @@ export class SendspinSession {
     if (this.hooks.onPlayerState) {
       this.hooks.onPlayerState(this, update);
     }
-    if (payload.source && this.hooks.onSourceState) {
+    if (payload.source && typeof payload.source === 'object' && this.roles.includes(Roles.SOURCE)) {
+      this.sourceStateReceived = true;
+      const previousSignal = this.sourceSignal;
       this.sourceState = payload.source.state ?? null;
       this.sourceSignal = payload.source.signal ?? null;
-      this.hooks.onSourceState(this, {
+      this.hooks.onSourceState?.(this, {
         clientId: this.clientId,
         roles,
         state: payload.source.state,
         level: payload.source.level,
         signal: payload.source.signal,
       });
+      /*
+       * rc1 drops the source `state` and leaves `signal` as the source's own say on
+       * whether it has audio to offer; a change to `present` or `absent` is the
+       * server's cue to send `start` or `stop`. The first signal after the role
+       * came up, or after the client is available again, counts as a change.
+       */
+      const fresh = previousSignal !== this.sourceSignal || (wasAvailable !== true && this.available === true);
+      if (this.sourceSignal && fresh) {
+        this.hooks.onSourceSignalChanged?.(this, this.sourceSignal);
+      }
     } else if (payload.source) {
       this.sourceState = payload.source.state ?? null;
       this.sourceSignal = payload.source.signal ?? null;
     }
+    this.flushPendingSourceStart();
   }
 
   /**
@@ -1628,8 +1677,10 @@ export class SendspinSession {
     this.hooks.onSourceStreamStart?.(this, format);
   }
 
-  private handleClientStreamEnd(): void {
+  private handleClientStreamEnd(payload?: { roles?: unknown }): void {
     if (!this.roles.includes(Roles.SOURCE)) return;
+    // Spec main (#337): an end naming roles ends only those; omitted, it ends them all.
+    if (Array.isArray(payload?.roles) && !payload.roles.some((r) => String(r).split('@')[0] === 'source')) return;
     this.sourceStreamFormat = null;
     this.hooks.onSourceStreamEnd?.(this);
   }
@@ -1998,14 +2049,44 @@ export class SendspinSession {
       return;
     }
     const player = commandPayload.player ? this.playerCommandForPeer(commandPayload.player) : undefined;
-    const source =
-      commandPayload.source && this.roles.includes(Roles.SOURCE) ? commandPayload.source : undefined;
+    const source = commandPayload.source ? this.sourceCommandForPeer(commandPayload.source) : undefined;
     if (!player && !source) return;
     const message: ServerCommandMessage = {
       type: 'server/command',
       payload: { ...(player ? { player } : {}), ...(source ? { source } : {}) },
     };
     this.sendJson(message);
+  }
+
+  /**
+   * The source command an rc1 peer may be sent now, or undefined.
+   *
+   * rc1: the server MUST NOT send `start` unless the source role is active,
+   * `'playback'` is declared, the source object of the client's `client/state`
+   * has arrived and the latest state reports `available: true`. A `start` asked
+   * for earlier is held and sent from {@link flushPendingSourceStart}; a `stop`
+   * withdraws a held one.
+   */
+  private sourceCommandForPeer(
+    request: NonNullable<ServerCommandPayload['source']>,
+  ): ServerCommandPayload['source'] | undefined {
+    if (!this.roles.includes(Roles.SOURCE)) return undefined;
+    if (request.command === SourceCommand.STOP) this.pendingSourceStart = null;
+    if (request.command !== SourceCommand.START || this.sourceStartAllowed()) return request;
+    this.pendingSourceStart = { ...request };
+    return undefined;
+  }
+
+  private sourceStartAllowed(): boolean {
+    return this.sourceStateReceived && this.initialStateReceived && this.available !== false;
+  }
+
+  /** Send a held source `start` once the client's state allows it. */
+  private flushPendingSourceStart(): void {
+    if (!this.pendingSourceStart || !this.sourceStartAllowed()) return;
+    const source = this.pendingSourceStart;
+    this.pendingSourceStart = null;
+    this.sendJson({ type: 'server/command', payload: { source } });
   }
 
   /**

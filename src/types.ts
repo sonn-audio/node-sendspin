@@ -485,7 +485,8 @@ export interface PlayerStatePayload {
 }
 
 export interface SourceStatePayload {
-  state: SourceStateType;
+  /** Pre-rc1 only: rc1 sources report just `signal` (and spec main #335 makes it required). */
+  state?: SourceStateType;
   level?: number;
   signal?: SourceSignalType;
 }
