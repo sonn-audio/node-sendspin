@@ -5,7 +5,7 @@
  *
  *   1. client -> `client/init`  {client_id, version, suite}   (cleartext TEXT)
  *   2. server -> `server/init`  {server_id, version}          (cleartext TEXT)
- *   3. server -> `noise/handshake` message 1, payload {psk_id}
+ *   3. server -> `noise/handshake` message 1, payload {psk_id, psk_category}
  *   4. client -> `noise/handshake` message 2, payload {}
  *   5. transport mode: binary frames only
  *
@@ -38,6 +38,27 @@ export enum PskCategory {
   SENTINEL = 'sentinel',
   /** A stored per-client credential from a completed pairing. */
   LONG_TERM = 'long_term',
+  /** A Pairing PSK distributed out of band to admit a new client. */
+  PAIRING = 'pairing',
+}
+
+/**
+ * The two-letter code a category travels under in Noise message 1's
+ * `psk_category`. It binds both sides to the same use of the PSK, so a client
+ * holding the matched PSK under another category falls back to the Sentinel.
+ */
+export const PSK_CATEGORY_CODE: Readonly<Record<PskCategory, string>> = {
+  [PskCategory.SENTINEL]: 'sn',
+  [PskCategory.LONG_TERM]: 'lt',
+  [PskCategory.PAIRING]: 'pr',
+};
+
+/** The category a wire code names, or null for a code this side does not know. */
+export function pskCategoryFromCode(code: unknown): PskCategory | null {
+  for (const [category, value] of Object.entries(PSK_CATEGORY_CODE)) {
+    if (value === code) return category as PskCategory;
+  }
+  return null;
 }
 
 export interface ResolvedPsk {
@@ -154,7 +175,10 @@ export async function beginServerHandshake(options: {
   });
 
   const message1 = session.writeMessage(
-    Buffer.from(JSON.stringify({ psk_id: resolved.pskId }), 'utf8'),
+    Buffer.from(
+      JSON.stringify({ psk_id: resolved.pskId, psk_category: PSK_CATEGORY_CODE[resolved.category] }),
+      'utf8',
+    ),
   );
 
   return {
@@ -197,16 +221,28 @@ export async function beginServerHandshake(options: {
 }
 
 /**
- * Given the `psk_id` message 1 named, return the matching PSK, or null to abort.
+ * Given the `psk_id` and `psk_category` message 1 named, return the matching PSK,
+ * or null when this side holds no PSK of that category under that id.
+ *
+ * `category` is null when the server predates `psk_category` (pre-1.0.0-rc1); a
+ * resolver then matches on the id alone. A null result is not fatal: the
+ * handshake falls back to the Sentinel PSK, as the spec's Sentinel Fallback
+ * requires, so the server learns the credential is gone instead of seeing a
+ * silent close.
  *
  * A client with no pairing store recognises only the Sentinel PSK — which is what
  * {@link defaultClientPskResolver} does.
  */
-export type PskResolver = (pskId: string) => ResolvedPsk | null | Promise<ResolvedPsk | null>;
+export type PskResolver = (
+  pskId: string,
+  category: PskCategory | null,
+) => ResolvedPsk | null | Promise<ResolvedPsk | null>;
 
 /** Recognise the Sentinel PSK and nothing else: unpaired access, no stored credentials. */
-export const defaultClientPskResolver: PskResolver = (pskId) =>
-  pskId === SENTINEL_PSK_ID ? SENTINEL_RESOLVED : null;
+export const defaultClientPskResolver: PskResolver = (pskId, category) =>
+  pskId === SENTINEL_PSK_ID && (category === null || category === PskCategory.SENTINEL)
+    ? SENTINEL_RESOLVED
+    : null;
 
 export interface ClientHandshakeResult extends Omit<HandshakeResult, 'clientId'> {
   /** The server's static public key, base64url — its authenticated `server_id`. */
@@ -299,8 +335,18 @@ export function beginClientHandshake(options: {
       }
       const named = parseJson(plaintext.toString('utf8'), 'Noise message 1 payload');
       const pskId = typeof named.psk_id === 'string' ? named.psk_id : '';
-      const resolved = await pskResolver(pskId);
-      if (!resolved) throw new HandshakeAbortedError(`no PSK matches psk_id=${pskId}`);
+      // Absent: a server from before the field existed. Present but unknown: a
+      // silent failure, so a category this side cannot honour is never guessed at.
+      let category: PskCategory | null = null;
+      if (named.psk_category !== undefined) {
+        category = pskCategoryFromCode(named.psk_category);
+        if (!category) {
+          throw new HandshakeAbortedError(`unknown psk_category ${String(named.psk_category)}`);
+        }
+      }
+      // A miss completes the handshake under the Sentinel rather than failing, so
+      // the server sees an authenticated credential-mismatch signal.
+      const resolved = (await pskResolver(pskId, category)) ?? SENTINEL_RESOLVED;
       session.mixPsk(resolved.psk);
       const message2 = session.writeMessage(Buffer.from('{}', 'utf8'));
       return {
