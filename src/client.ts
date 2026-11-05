@@ -1528,21 +1528,24 @@ export class SendspinClient {
     pending.finish({ measurement, maxError, receivedUs });
   }
 
+  /**
+   * A `stream/start` starts a stream or reconfigures a running one. Listeners
+   * hear every one that carries an artwork or visualizer object (the new
+   * configuration is the only place a reconfiguration shows) and every one that
+   * starts the player stream; a player-only format update stays internal, as it
+   * always has.
+   */
   private async handleStreamStart(message: StreamStartMessage): Promise<void> {
     const { player, artwork, visualizer } = message.payload;
-    let started = false;
+    let notify = !!artwork || !!visualizer;
 
-    if (visualizer) {
-      started ||= !this.visualizerStreamActive;
-      this.visualizerStreamActive = true;
-    }
+    if (visualizer) this.visualizerStreamActive = true;
 
     if (artwork) {
       // A new configuration replaces the stream's; a transfer under the old one is dropped.
       if (this.artworkStreamActive) {
         for (const channel of [...this.artworkPending.keys()]) this.discardPendingArtwork(channel);
       }
-      started ||= !this.artworkStreamActive;
       this.artworkStreamActive = true;
     }
 
@@ -1553,13 +1556,10 @@ export class SendspinClient {
       const codecHeader = player.codec_header ? Buffer.from(player.codec_header, 'base64') : undefined;
       this.configureAudioOutput(new AudioFormat(player.codec, pcmFormat, codecHeader));
       this.currentPlayer = player;
-      if (!isFormatUpdate) {
-        this.notifyStreamStart(message);
-        return;
-      }
+      if (!isFormatUpdate) notify = true;
     }
 
-    if (started) this.notifyStreamStart(message);
+    if (notify) this.notifyStreamStart(message);
   }
 
   private handleStreamClear(message: StreamClearMessage): void {
