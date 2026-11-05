@@ -337,6 +337,14 @@ export class SendspinSession {
   private visualizerStreamConfig: VisualizerStreamConfig | null = null;
   private expectVolume = false;
   private expectMute = false;
+  /** Player commands a legacy hello listed in `player@v1_support.supported_commands` (pre-#177). */
+  private helloPlayerCommands: string[] = [];
+  /** `supported_commands` from the latest `client/state` player object (#177), null until one arrives. */
+  private statePlayerCommands: string[] | null = null;
+  /** A `client/state` carrying the player object has arrived; no player command may precede it. */
+  private playerStateReceived = false;
+  /** Controller commands as last offered in `sendControllerState`, after per-peer filtering. */
+  private offeredControllerCommands: ReadonlySet<string> | null = null;
   private warnedMissingVolume = false;
   private warnedMissingMute = false;
   private initialStateReceived = false;
@@ -625,6 +633,14 @@ export class SendspinSession {
     return formats
       .filter((fmt: unknown): fmt is SupportedAudioFormat => Boolean(fmt))
       .map((fmt: SupportedAudioFormat) => ({ ...fmt }));
+  }
+
+  /**
+   * Player commands this client accepts: those listed in its latest `client/state`
+   * player object (#177), plus any a legacy hello listed. Empty until either says.
+   */
+  getPlayerSupportedCommands(): string[] {
+    return [...new Set([...this.helloPlayerCommands, ...(this.statePlayerCommands ?? [])])];
   }
 
   getArtworkChannels(): SendspinArtworkChannel[] {
@@ -1014,6 +1030,9 @@ export class SendspinSession {
     this.blindMediaCommands = unnameableMediaCommands(this.deviceInfo);
     this.trustLevel = payload?.trust_level === TrustLevel.USER ? TrustLevel.USER : TrustLevel.NONE;
     this.unpairedAccess = (payload?.unpaired_access as UnpairedAccess | undefined)?.enabled === true;
+    this.helloPlayerCommands = Array.isArray(this.playerSupport?.supported_commands)
+      ? this.playerSupport.supported_commands.filter((c: unknown): c is string => typeof c === 'string')
+      : [];
     this.expectVolume = (this.playerSupport?.supported_commands ?? []).includes(PlayerCommand.VOLUME);
     this.expectMute = (this.playerSupport?.supported_commands ?? []).includes(PlayerCommand.MUTE);
     const artworkChannels = Array.isArray(artworkSupport?.channels) ? artworkSupport.channels : [];
@@ -1069,14 +1088,6 @@ export class SendspinSession {
     if (payload.artwork !== undefined) {
       if (!this.handleArtworkState(payload.artwork)) return;
     }
-    if (!this.initialStateReceived) {
-      this.initialStateReceived = true;
-      if (this.initialStateTimer) {
-        clearTimeout(this.initialStateTimer);
-        this.initialStateTimer = null;
-      }
-      this.maybeNotifyIdentified();
-    }
     const roles = [...this.roles];
     const state =
       typeof payload.state === 'string'
@@ -1107,6 +1118,25 @@ export class SendspinSession {
      * requires it to account for, and the one thing that made it visible was audio arriving early.
      */
     this.readPlayerTiming(payload.player);
+    if (payload.player && typeof payload.player === 'object' && this.roles.includes(Roles.PLAYER)) {
+      this.playerStateReceived = true;
+      const commands = payload.player.supported_commands;
+      if (Array.isArray(commands)) {
+        this.statePlayerCommands = commands.filter((c: unknown): c is string => typeof c === 'string');
+      } else if (!this.legacyWire) {
+        this.flagNoncompliance('client/state player object has no supported_commands');
+      }
+    }
+    // After the role objects are read, so a consumer reacting to identification
+    // already sees the player's timing and the commands it accepts.
+    if (!this.initialStateReceived) {
+      this.initialStateReceived = true;
+      if (this.initialStateTimer) {
+        clearTimeout(this.initialStateTimer);
+        this.initialStateTimer = null;
+      }
+      this.maybeNotifyIdentified();
+    }
     const update: SendspinPlayerStateUpdate = {
       clientId: this.clientId,
       roles,
@@ -1268,6 +1298,9 @@ export class SendspinSession {
        */
       if (!this.roles.includes(Roles.CONTROLLER)) {
         this.flagNoncompliance('client/command carried a controller object without the controller role');
+      } else if (!this.legacyWire && !this.offeredControllerCommands?.has(controller.command)) {
+        // rc1 (#268): a command absent from the current supported_commands is ignored.
+        this.flagNoncompliance(`client/command sent controller command ${String(controller.command)} that was not offered`);
       } else {
         const cmd: SendspinGroupCommand = {
           clientId: this.clientId,
@@ -1562,15 +1595,80 @@ export class SendspinSession {
             },
           }
         : payloadOrCommand;
-    const wantsPlayer = !!commandPayload.player;
-    const wantsSource = !!commandPayload.source;
-    const canSendPlayer = wantsPlayer && this.roles.includes(Roles.PLAYER);
-    const canSendSource = wantsSource && this.roles.includes(Roles.SOURCE);
-    if (!canSendPlayer && !canSendSource) {
+    if (this.legacyWire) {
+      const wantsPlayer = !!commandPayload.player;
+      const wantsSource = !!commandPayload.source;
+      const canSendPlayer = wantsPlayer && this.roles.includes(Roles.PLAYER);
+      const canSendSource = wantsSource && this.roles.includes(Roles.SOURCE);
+      if (!canSendPlayer && !canSendSource) {
+        return;
+      }
+      let outgoing = commandPayload;
+      if (commandPayload.player?.command === PlayerCommand.SET_OUTPUT_DELAY) {
+        // A legacy peer knows the command by its pre-#164 name only.
+        const { output_delay_ms, ...rest } = commandPayload.player;
+        outgoing = {
+          ...commandPayload,
+          player: {
+            ...rest,
+            command: PlayerCommand.SET_STATIC_DELAY,
+            static_delay_ms: rest.static_delay_ms ?? output_delay_ms,
+          },
+        };
+      }
+      const message: ServerCommandMessage = { type: 'server/command', payload: outgoing };
+      this.sendJson(message);
       return;
     }
-    const message: ServerCommandMessage = { type: 'server/command', payload: commandPayload };
+    const player = commandPayload.player ? this.playerCommandForPeer(commandPayload.player) : undefined;
+    const source =
+      commandPayload.source && this.roles.includes(Roles.SOURCE) ? commandPayload.source : undefined;
+    if (!player && !source) return;
+    const message: ServerCommandMessage = {
+      type: 'server/command',
+      payload: { ...(player ? { player } : {}), ...(source ? { source } : {}) },
+    };
     this.sendJson(message);
+  }
+
+  /**
+   * The player command an rc1 peer may be sent for what the caller asked, or undefined.
+   *
+   * rc1 (#177) has the server send only commands the player's latest `client/state`
+   * lists, and none before that state arrives; the client ignores anything else.
+   * The output-delay command is matched to the name the player offers, so a caller
+   * sending `set_static_delay` + `static_delay_ms` (the pre-#164 spelling) still
+   * reaches a player that offers `set_output_delay`. Values are put in the spec's
+   * integer ranges, and fields that do not belong to the command are left out.
+   */
+  private playerCommandForPeer(
+    request: NonNullable<ServerCommandPayload['player']>,
+  ): ServerCommandPayload['player'] | undefined {
+    if (!this.roles.includes(Roles.PLAYER) || !this.playerStateReceived) return undefined;
+    const offered = new Set(this.getPlayerSupportedCommands());
+    switch (request.command) {
+      case PlayerCommand.VOLUME:
+        if (!offered.has(PlayerCommand.VOLUME) || typeof request.volume !== 'number') return undefined;
+        return { command: PlayerCommand.VOLUME, volume: clampInt(request.volume, 0, 100) };
+      case PlayerCommand.MUTE:
+        if (!offered.has(PlayerCommand.MUTE) || typeof request.mute !== 'boolean') return undefined;
+        return { command: PlayerCommand.MUTE, mute: request.mute };
+      case PlayerCommand.SET_OUTPUT_DELAY:
+      case PlayerCommand.SET_STATIC_DELAY: {
+        const delay = request.output_delay_ms ?? request.static_delay_ms;
+        if (typeof delay !== 'number' || !Number.isFinite(delay)) return undefined;
+        const ms = clampInt(delay, 0, 5000);
+        if (offered.has(PlayerCommand.SET_OUTPUT_DELAY)) {
+          return { command: PlayerCommand.SET_OUTPUT_DELAY, output_delay_ms: ms };
+        }
+        if (offered.has(PlayerCommand.SET_STATIC_DELAY)) {
+          return { command: PlayerCommand.SET_STATIC_DELAY, static_delay_ms: ms };
+        }
+        return undefined;
+      }
+      default:
+        return undefined;
+    }
   }
 
   sendGroupUpdate(playbackState: PlaybackStateType, groupId?: string, groupName?: string): void {
@@ -1651,9 +1749,11 @@ export class SendspinSession {
   sendControllerState(controller: ControllerStatePayload): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.CONTROLLER)) return;
+    const offered = this.withoutBlindCommands(controller);
+    this.offeredControllerCommands = new Set(offered.supported_commands ?? []);
     const message: ServerStateMessage = {
       type: 'server/state',
-      payload: { controller: this.withoutBlindCommands(controller) },
+      payload: { controller: offered },
     };
     this.sendJson(message);
   }
