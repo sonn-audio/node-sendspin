@@ -125,6 +125,20 @@ const clampU16 = (v: number): number => Math.max(0, Math.min(65535, Math.round(v
 const clampU8 = (v: number): number => Math.max(0, Math.min(255, Math.round(v)));
 const clampInt = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, Math.round(v)));
 
+/** `text` cut to at most `maxBytes` of UTF-8, never splitting a character. */
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (used + size > maxBytes) break;
+    out += ch;
+    used += size;
+  }
+  return out;
+}
+
 const samePlayerFormat = (a: PlayerFormat, b: PlayerFormat): boolean =>
   a.codec === b.codec && a.sampleRate === b.sampleRate && a.channels === b.channels && a.bitDepth === b.bitDepth;
 
@@ -349,6 +363,8 @@ export class SendspinSession {
   private statePlayerCommands: string[] | null = null;
   /** A `client/state` carrying the player object has arrived; no player command may precede it. */
   private playerStateReceived = false;
+  /** The group id and name last sent an rc1 peer, to fill an update that omits them. */
+  private lastGroup: { groupId: string; groupName: string } | null = null;
   /** The format the player's latest `client/state` prefers (#195), or null for no preference. */
   private playerPreferredFormat: PlayerFormat | null = null;
   /** Controller commands as last offered in `sendControllerState`, after per-peer filtering. */
@@ -1812,18 +1828,45 @@ export class SendspinSession {
     }
   }
 
+  /**
+   * Tell the client about its group.
+   *
+   * rc1 (#216, #260) has every `group/update` carry all three fields, and only
+   * `'playing'` or `'stopped'` as the state; a paused group reports `'stopped'`
+   * (spec main #346). So for an rc1 peer `PAUSED` goes out as `'stopped'` (the
+   * session still reports it as paused to its host), an omitted id or name is the
+   * last one sent, and the name is cut to 64 bytes of UTF-8 (#339). A legacy peer
+   * gets the arguments as given.
+   */
   sendGroupUpdate(playbackState: PlaybackStateType, groupId?: string, groupName?: string): void {
     if (!this.ready) return;
     this.playbackState = playbackState;
-    const message = {
+    if (this.legacyWire) {
+      const message = {
+        type: 'group/update',
+        payload: {
+          playback_state: playbackState,
+          group_id: groupId,
+          group_name: groupName,
+        },
+      };
+      this.sendJson(message as any);
+      return;
+    }
+    const fallback = this.lastGroup ?? this.getDefaultGroupInfo();
+    const group = {
+      groupId: groupId ?? fallback.groupId,
+      groupName: truncateUtf8(groupName ?? fallback.groupName, 64),
+    };
+    this.lastGroup = group;
+    this.sendJson({
       type: 'group/update',
       payload: {
-        playback_state: playbackState,
-        group_id: groupId,
-        group_name: groupName,
+        playback_state: playbackState === PlaybackStateType.PLAYING ? 'playing' : 'stopped',
+        group_id: group.groupId,
+        group_name: group.groupName,
       },
-    };
-    this.sendJson(message as any);
+    });
   }
 
   /**
