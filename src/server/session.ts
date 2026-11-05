@@ -162,6 +162,9 @@ function mergeRoleState(state: Record<string, unknown>, update: object, skip: re
   }
 }
 
+/** Visualizer types rc1 defines; `pitch` (type 21) is reserved there (#195). */
+const RC1_VISUALIZER_TYPES: readonly VisualizerType[] = ['loudness', 'f_peak', 'spectrum', 'beat', 'peak'];
+
 /** A role family that receives a server-to-client stream. */
 export type StreamFamily = 'player' | 'artwork' | 'visualizer';
 
@@ -358,6 +361,8 @@ export class SendspinSession {
   /** Images sent while the artwork `stream/start` was held, sent once it goes out. */
   private readonly artworkHeld = new Map<number, Buffer>();
   private visualizerSupport: VisualizerSupport | null = null;
+  /** The visualizer config the host last asked to stream, before fitting it to the client. */
+  private visualizerHostConfig: VisualizerStreamConfig | null = null;
   /** An rc1 visualizer's stream config arrived in `client/state` (#195). */
   private visualizerStateReceived = false;
   /** Last visualizer@v1 config we announced, so a renegotiation can patch it. */
@@ -1132,6 +1137,9 @@ export class SendspinSession {
     if (payload.artwork !== undefined) {
       if (!this.handleArtworkState(payload.artwork)) return;
     }
+    if ((payload as { visualizer?: unknown }).visualizer !== undefined) {
+      if (!this.handleVisualizerState((payload as { visualizer?: unknown }).visualizer)) return;
+    }
     const roles = [...this.roles];
     const state =
       typeof payload.state === 'string'
@@ -1314,6 +1322,87 @@ export class SendspinSession {
     if (typeof player.min_buffer_ms === 'number' && Number.isFinite(player.min_buffer_ms)) {
       this.minBufferMs = clampInt(player.min_buffer_ms, 0, 30000);
     }
+  }
+
+  /**
+   * Take an rc1 visualizer's stream config from its `client/state` (#195).
+   *
+   * rc1 moved `types`, `rate_max` and `spectrum` out of the hello into the
+   * `client/state` visualizer object, so an rc1 hello yields no types and nothing
+   * was ever streamed. The config now lands in {@link getVisualizerSupport}; a
+   * change while the stream is up re-derives it and re-sends `stream/start` when
+   * that changes anything, firing `onVisualizerFormatChanged`. `spectrum` in
+   * `types` without a `spectrum` object is a protocol error and closes. Type 21
+   * (`pitch`) is reserved in rc1 and never taken from here.
+   *
+   * Returns false when the connection is closing.
+   */
+  private handleVisualizerState(raw: unknown): boolean {
+    if (!this.roles.includes(Roles.VISUALIZER)) {
+      this.flagNoncompliance('client/state carried a visualizer object without the visualizer@v1 role');
+      return true;
+    }
+    if (this.legacyVisualizer) {
+      this.flagNoncompliance('client/state carried a visualizer object after a hello that declared its config');
+      return true;
+    }
+    const obj = raw as { types?: unknown; rate_max?: unknown; spectrum?: unknown } | null;
+    if (!obj || typeof obj !== 'object' || !Array.isArray(obj.types)
+      || typeof obj.rate_max !== 'number' || !(obj.rate_max > 0)) {
+      this.flagNoncompliance('client/state visualizer object needs types and a positive rate_max');
+      return true;
+    }
+    const requested = obj.types as unknown[];
+    if (requested.includes('spectrum') && (!obj.spectrum || typeof obj.spectrum !== 'object')) {
+      this.closeWith(1002, 'visualizer requests spectrum without a spectrum config');
+      return false;
+    }
+    const parsed = this.parseVisualizerSupport({
+      buffer_capacity: this.visualizerSupport?.buffer_capacity ?? 0,
+      types: requested.filter((t) => RC1_VISUALIZER_TYPES.includes(t as VisualizerType)),
+      rate_max: Math.floor(obj.rate_max),
+      ...(requested.includes('spectrum') ? { spectrum: obj.spectrum } : {}),
+    });
+    this.visualizerSupport = parsed;
+    this.visualizerStateReceived = true;
+    if (this.pendingVisualizerConfig) {
+      this.pendingVisualizerConfig = this.fitVisualizerConfig(this.visualizerHostConfig ?? this.pendingVisualizerConfig);
+    }
+    const active = this.activeStreams.has('visualizer') ? this.visualizerStreamConfig : null;
+    if (active) {
+      // Re-derived from what the host asked to stream, so a type the client drops
+      // and later asks for again comes back.
+      const next = this.fitVisualizerConfig(this.visualizerHostConfig ?? active);
+      if (JSON.stringify(next) !== JSON.stringify(this.fitVisualizerConfig(active, false))) {
+        this.openVisualizerStream(next);
+        this.hooks.onVisualizerFormatChanged?.(this, { ...next });
+      }
+    }
+    return true;
+  }
+
+  /**
+   * A visualizer stream config cut down to what an rc1 client currently asks for.
+   *
+   * rc1: `types` MUST be a subset of the requested ones, `rate_max` MUST NOT exceed
+   * the requested rate, `spectrum` MUST match the requested config, and
+   * `tracks_downbeats` is required with `beat` and absent without it. With `fit`
+   * false only the shape rules are applied, to compare against what was sent.
+   */
+  private fitVisualizerConfig(config: VisualizerStreamConfig, fit = true): VisualizerStreamConfig {
+    const support = this.visualizerSupport;
+    let types = config.types.filter((t) => t !== 'pitch');
+    let rateMax = config.rate_max;
+    let spectrum = config.spectrum;
+    if (fit && support && this.visualizerStateReceived) {
+      types = types.filter((t) => support.types.includes(t));
+      rateMax = Math.min(rateMax, support.rate_max);
+      spectrum = support.spectrum;
+    }
+    const out: VisualizerStreamConfig = { types, rate_max: rateMax };
+    if (types.includes('spectrum') && spectrum) out.spectrum = { ...spectrum };
+    if (types.includes('beat')) out.tracks_downbeats = config.tracks_downbeats ?? false;
+    return out;
   }
 
   /**
@@ -2276,6 +2365,14 @@ export class SendspinSession {
   sendVisualizerStreamStartV1(config: VisualizerStreamConfig): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.VISUALIZER)) return;
+    this.visualizerHostConfig = { ...config };
+    this.openVisualizerStream(config);
+  }
+
+  private openVisualizerStream(config: VisualizerStreamConfig): void {
+    if (!this.legacyVisualizer && !this.legacyWire) {
+      config = this.fitVisualizerConfig(config);
+    }
     if (this.holdStreamStart('visualizer')) {
       this.pendingVisualizerConfig = { ...config };
       return;
@@ -2337,6 +2434,9 @@ export class SendspinSession {
 
   /** Perceived pitch as MIDI 8.8 fixed-point + confidence (0-255). */
   sendVisualizerPitch(midiQ88: number, confidence: number, timestampUs?: number): void {
+    // Type 21 is reserved in rc1 ("MUST NOT be used"); only a hello-configured
+    // (pre-#195) visualizer@v1 peer, which may have asked for pitch, gets it.
+    if (!this.legacyVisualizer) return;
     const payload = Buffer.alloc(3);
     payload.writeUInt16BE(clampU16(midiQ88), 0);
     payload.writeUInt8(clampU8(confidence), 2);
@@ -2597,7 +2697,7 @@ export class SendspinSession {
       } else if (family === 'visualizer' && this.pendingVisualizerConfig) {
         const config = this.pendingVisualizerConfig;
         this.pendingVisualizerConfig = null;
-        this.sendVisualizerStreamStartV1(config);
+        this.openVisualizerStream(config);
       }
     }
   }
