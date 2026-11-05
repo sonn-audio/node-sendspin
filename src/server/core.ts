@@ -296,6 +296,11 @@ export class SendspinCore {
     this.getSession(clientId)?.sendStreamEnd(roles);
   }
 
+  /** End only the player and visualizer streams, keeping the artwork up: a pause (spec #346). */
+  endPlaybackStreams(clientId: string): void {
+    this.getSession(clientId)?.endPlaybackStreams();
+  }
+
   sendGroupUpdate(
     clientId: string,
     playbackState: PlaybackStateType,

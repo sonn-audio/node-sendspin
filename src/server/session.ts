@@ -148,6 +148,9 @@ function mergeRoleState(state: Record<string, unknown>, update: object, skip: re
   }
 }
 
+/** A role family that receives a server-to-client stream. */
+export type StreamFamily = 'player' | 'artwork' | 'visualizer';
+
 export type SendspinConnectionMeta = {
   zoneId?: number;
   playerId?: string;
@@ -389,7 +392,16 @@ export class SendspinSession {
 
   private hooks: SendspinSessionHooks = {};
   private hooksAttached = false;
-  private activeStream = false;
+  /**
+   * Server-to-client streams currently open on this connection, by role family.
+   *
+   * rc1 forbids a `stream/clear` or `stream/end` naming a role with no active
+   * stream, or sent when none is (messaging.md), so both are filtered against it.
+   */
+  private readonly activeStreams = new Set<StreamFamily>();
+  private get activeStream(): boolean {
+    return this.activeStreams.has('player');
+  }
   private streamFormat: PlayerFormat = {
     codec: AudioCodec.PCM,
     sampleRate: 48000,
@@ -1534,7 +1546,7 @@ export class SendspinSession {
     };
     const payload: StreamStartPayload = { server_transmitted: serverNowUs(), player };
     const message: StreamStartMessage = { type: 'stream/start', payload };
-    this.activeStream = true;
+    this.activeStreams.add('player');
     this.sendJson(message);
   }
 
@@ -1550,35 +1562,106 @@ export class SendspinSession {
     };
     const payload: StreamStartPayload = { server_transmitted: serverNowUs(), player };
     const message: StreamStartMessage = { type: 'stream/start', payload };
-    this.activeStream = true;
+    this.activeStreams.add('player');
     this.sendJson(message);
   }
 
+  /**
+   * Clear buffered data on the client's streams (a seek, a track jump).
+   *
+   * An rc1 peer is sent it only for roles whose stream is active (rc1: "The server
+   * MUST NOT send this message when no targeted streams are active ... Every listed
+   * role MUST have an active stream"), with role names reduced to their families,
+   * and not at all when nothing is left. So sonn core's usual `stream/end` followed
+   * by `stream/clear` costs nothing on the wire. A legacy peer gets it as before.
+   */
   sendStreamClear(roles?: RoleName[]): void {
     if (!this.ready) return;
-    const payload: StreamClearPayload = {
-      server_transmitted: serverNowUs(),
-      roles: this.filterStreamRoles(roles, STREAM_CLEAR_ROLE_FAMILIES),
-    };
-    const message: StreamClearMessage = { type: 'stream/clear', payload };
-    this.streamGeneration += 1;
-    this.sendJson(message);
+    if (this.legacyWire) {
+      const payload: StreamClearPayload = {
+        server_transmitted: serverNowUs(),
+        roles: this.filterStreamRoles(roles, STREAM_CLEAR_ROLE_FAMILIES),
+      };
+      const message: StreamClearMessage = { type: 'stream/clear', payload };
+      this.streamGeneration += 1;
+      this.sendJson(message);
+      return;
+    }
+    const targets = this.activeTargets(roles, STREAM_CLEAR_ROLE_FAMILIES);
+    if (!targets.length) return;
+    if (targets.includes('player')) {
+      this.streamGeneration += 1;
+    }
+    this.sendJson({
+      type: 'stream/clear',
+      payload: { server_transmitted: serverNowUs(), ...(roles ? { roles: targets } : {}) },
+    });
   }
 
+  /**
+   * End the client's streams: the given roles, or all of them when omitted.
+   *
+   * For an rc1 peer only roles with an active stream are ended, and nothing is
+   * sent when none is (rc1 stream/end rules). Note that a role-less end also ends
+   * the artwork stream, which clears the device's image; to pause, end only
+   * `['player', 'visualizer']` (spec main #346), as {@link endPlaybackStreams} does.
+   */
   sendStreamEnd(roles?: RoleName[]): void {
     if (!this.ready) return;
-    if (!roles || roles.some((role) => String(role).split('@')[0] === 'artwork')) {
+    if (this.legacyWire) {
+      if (!roles || roles.some((role) => String(role).split('@')[0] === 'artwork')) {
+        this.endArtworkStream();
+      }
+      const payload: StreamEndPayload = {
+        server_transmitted: serverNowUs(),
+        roles: this.filterStreamRoles(roles, STREAM_END_ROLE_FAMILIES),
+      };
+      const message: StreamEndMessage = { type: 'stream/end', payload };
+      this.activeStreams.clear();
+      this.streamGeneration += 1;
+      this.sendJson(message);
+      return;
+    }
+    const targets = this.activeTargets(roles, STREAM_END_ROLE_FAMILIES);
+    if (!targets.length) return;
+    if (targets.includes('artwork')) {
       // rc1: a transfer in flight is cancelled before the artwork stream/end.
       this.endArtworkStream();
     }
-    const payload: StreamEndPayload = {
-      server_transmitted: serverNowUs(),
-      roles: this.filterStreamRoles(roles, STREAM_END_ROLE_FAMILIES),
-    };
-    const message: StreamEndMessage = { type: 'stream/end', payload };
-    this.activeStream = false;
-    this.streamGeneration += 1;
-    this.sendJson(message);
+    for (const family of targets) this.activeStreams.delete(family);
+    if (targets.includes('visualizer')) {
+      // A later renegotiation must not re-open a stream the server ended.
+      this.visualizerStreamConfig = null;
+    }
+    if (targets.includes('player')) {
+      this.streamGeneration += 1;
+    }
+    // rc1 removed `server_transmitted` from stream/end (#167).
+    this.sendJson({ type: 'stream/end', payload: roles ? { roles: targets } : {} });
+  }
+
+  /**
+   * End the `player` and `visualizer` streams and leave `artwork` alone.
+   *
+   * This is what a pause is (spec main #346: "When a group pauses, the server MUST
+   * end the active player and visualizer streams, but not the artwork stream"), so
+   * the device keeps showing the cover. Resume with a fresh `stream/start`.
+   */
+  endPlaybackStreams(): void {
+    this.sendStreamEnd(['player', 'visualizer']);
+  }
+
+  /** Role families with a server-to-client stream open on this connection. */
+  getActiveStreams(): StreamFamily[] {
+    return [...this.activeStreams];
+  }
+
+  /** The active stream families a stream/clear or stream/end for `roles` reaches. */
+  private activeTargets(roles: RoleName[] | undefined, families: readonly string[]): StreamFamily[] {
+    const wanted = roles
+      ? roles.map((role) => (typeof role === 'string' ? role : '').split('@')[0])
+      : families;
+    return [...this.activeStreams].filter((family) => families.includes(family) && wanted.includes(family));
   }
 
   /**
@@ -1895,6 +1978,7 @@ export class SendspinSession {
       return;
     }
     this.artworkChannels = channels;
+    this.activeStreams.add('artwork');
     const message = {
       type: 'stream/start',
       payload: {
@@ -1985,6 +2069,7 @@ export class SendspinSession {
     // still starts, so a later client/state can switch a channel on.
     const channels = streamed.length ? next.slice(0, streamed[streamed.length - 1] + 1) : [];
     this.artworkStreamConfigs = next;
+    this.activeStreams.add('artwork');
     this.sendJson({
       type: 'stream/start',
       payload: { server_transmitted: serverNowUs(), artwork: { channels } },
@@ -2044,6 +2129,7 @@ export class SendspinSession {
   sendVisualizerStreamStart(config: Record<string, any> = {}): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.VISUALIZER_DRAFT_R1)) return;
+    this.activeStreams.add('visualizer');
     const message = {
       type: 'stream/start',
       payload: { server_transmitted: serverNowUs(), visualizer: { ...config } },
@@ -2104,6 +2190,7 @@ export class SendspinSession {
     // Kept so a later stream/request-format can be applied as the partial update it
     // is, instead of having to rebuild a config the session never saw.
     this.visualizerStreamConfig = { ...config };
+    this.activeStreams.add('visualizer');
     this.sendJson({
       type: 'stream/start',
       payload: { server_transmitted: serverNowUs(), visualizer },
