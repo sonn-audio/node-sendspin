@@ -176,6 +176,22 @@ function mergeRoleState(state: Record<string, unknown>, update: object, skip: re
   }
 }
 
+/** Spec main (#344) caps on a client/hello. */
+const CLIENT_HELLO_MAX_BYTES = 16384;
+const CLIENT_HELLO_MAX_DEPTH = 10;
+
+/** Nesting depth of a JSON value: an object or array is one level plus its deepest member. */
+function jsonDepth(value: unknown, limit = 64): number {
+  if (!value || typeof value !== 'object') return 0;
+  if (limit <= 0) return Infinity;
+  let deepest = 0;
+  for (const member of Object.values(value as object)) {
+    deepest = Math.max(deepest, jsonDepth(member, limit - 1));
+    if (deepest === Infinity) break;
+  }
+  return 1 + deepest;
+}
+
 /** Visualizer types rc1 defines; `pitch` (type 21) is reserved there (#195). */
 const RC1_VISUALIZER_TYPES: readonly VisualizerType[] = ['loudness', 'f_peak', 'spectrum', 'beat', 'peak'];
 
@@ -818,6 +834,24 @@ export class SendspinSession {
     }
     const type: string = (msg as any).type;
     let payload: unknown = (msg as any).payload;
+    if (type === 'client/hello' && !this.ready) {
+      /*
+       * Spec main (#344): a client/hello MUST NOT exceed 16384 bytes of UTF-8 JSON or
+       * nest deeper than 10 levels; servers MUST accept one within those limits and
+       * MAY close beyond them. Depth is counted from the payload object, the more
+       * lenient reading of "the root object is level 1".
+       */
+      if (Buffer.byteLength(text, 'utf8') > CLIENT_HELLO_MAX_BYTES) {
+        this.flagNoncompliance('client/hello exceeds 16384 bytes');
+        this.closeWith(1008, 'client/hello too large');
+        return;
+      }
+      if (jsonDepth(payload) > CLIENT_HELLO_MAX_DEPTH) {
+        this.flagNoncompliance('client/hello nests deeper than 10 levels');
+        this.closeWith(1008, 'client/hello nested too deeply');
+        return;
+      }
+    }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       if (payload === undefined && (type === 'client_stream/end' || type === 'client-stream/end' || type === 'client/leave')) {
         // Older sources send this one without a payload; the reference tolerates it.
