@@ -1,7 +1,15 @@
 import type { IncomingMessage } from 'node:http';
 import WebSocket from 'ws';
 
-import { BINARY_HEADER_SIZE, packBinaryHeaderRaw, unpackBinaryHeader } from '../binary.js';
+import {
+  BINARY_HEADER_SIZE,
+  LEGACY_PLAYER_AUDIO_HEADER_SIZE,
+  PLAYER_AUDIO_HEADER_SIZE,
+  packBinaryHeaderRaw,
+  packPlayerAudioHeader,
+  stampSendAhead,
+  unpackBinaryHeader,
+} from '../binary.js';
 import {
   AudioCodec,
   BinaryMessageType,
@@ -243,6 +251,17 @@ export class SendspinSession {
     width: number;
     height: number;
   }> = [];
+  /**
+   * How this peer speaks, decided once at hello time as the reference does.
+   *
+   * A legacy peer predates 1.0.0-rc1: it connected unencrypted, or its hello still
+   * carried `trust_level` (#158) or `player@v1_support.supported_commands` (#177).
+   * Every wire difference with no role-local marker of its own switches on this:
+   * the 9-byte audio header, the 2/3 fragment framing, and so on.
+   */
+  private legacyWire = false;
+  /** The hello carried visualizer stream config (`types`/`rate_max`/`spectrum`), pre-#195. */
+  private legacyVisualizer = false;
   private visualizerSupport: VisualizerSupport | null = null;
   /** Last visualizer@v1 config we announced, so a renegotiation can patch it. */
   private visualizerStreamConfig: VisualizerStreamConfig | null = null;
@@ -326,6 +345,30 @@ export class SendspinSession {
   /** Whether this connection is carrying its application messages under Noise. */
   isEncrypted(): boolean {
     return this.noisePhase === 'encrypted';
+  }
+
+  /**
+   * Whether this peer predates 1.0.0-rc1 and gets the pre-rc1 wire.
+   *
+   * Decided at hello time: an unencrypted connection, or a hello carrying
+   * `trust_level` or `player@v1_support.supported_commands`. False before the hello.
+   */
+  isLegacyWire(): boolean {
+    return this.legacyWire;
+  }
+
+  /** Whether the visualizer stream config came from the hello rather than `client/state`. */
+  usesLegacyVisualizerConfig(): boolean {
+    return this.legacyVisualizer;
+  }
+
+  /**
+   * Bytes of header in front of each player audio chunk on this connection: 13 for
+   * an rc1 peer (with `send_ahead`), 9 for a legacy one. A capacity count against
+   * the player's `buffer_capacity` has to include it.
+   */
+  getAudioHeaderSize(): number {
+    return this.legacyWire ? LEGACY_PLAYER_AUDIO_HEADER_SIZE : PLAYER_AUDIO_HEADER_SIZE;
   }
 
   /**
@@ -738,6 +781,16 @@ export class SendspinSession {
     const playerSupport = payload['player@v1_support'] ?? payload.player_support ?? null;
     const artworkSupport = payload['artwork@v1_support'] ?? payload.artwork_support ?? null;
     /*
+     * Sort the peer once, here, the way the reference does
+     * (aiosendspin `_note_client_hello_wire`): unencrypted, or a hello still
+     * carrying fields rc1 removed, means a pre-rc1 peer that must keep getting
+     * the wire it was built against.
+     */
+    this.legacyWire =
+      !encrypted
+      || (payload && typeof payload === 'object' && 'trust_level' in payload)
+      || Array.isArray(playerSupport?.supported_commands);
+    /*
      * Read the support object that belongs to the visualizer role we actually
      * activated, not whichever key happens to be present.
      *
@@ -810,6 +863,7 @@ export class SendspinSession {
       }));
     }
     if (this.roles.includes(Roles.VISUALIZER) && visualizerSupport) {
+      this.legacyVisualizer = ['types', 'rate_max', 'spectrum'].some((key) => key in visualizerSupport);
       this.visualizerSupport = this.parseVisualizerSupport(visualizerSupport);
     }
     this.initialStateRequired = this.roles.includes(Roles.PLAYER);
@@ -1174,9 +1228,25 @@ export class SendspinSession {
     );
   }
 
+  /**
+   * Send one player audio chunk.
+   *
+   * An rc1 peer reads a 13-byte header whose `send_ahead` (#167) is the time from
+   * transmit to `timestamp`, so it is written in {@link sendBinary}, immediately
+   * before encryption — on the deferred path too, where stamping at build time
+   * would overstate it by the wait. A legacy peer gets the 9-byte header it reads.
+   */
   sendPcmAudioFrame(frame: SendspinPcmFrame): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     this.ensureStreamStarted();
+    const build = (): Buffer => {
+      const ts = frame.timestampUs ?? serverNowUs();
+      const header = this.legacyWire
+        ? packBinaryHeaderRaw(BinaryMessageType.AUDIO_CHUNK, ts)
+        : packPlayerAudioHeader(ts);
+      return Buffer.concat([header, frame.data]);
+    };
+    const options = { stampSendAhead: !this.legacyWire };
     const buffered = this.ws.bufferedAmount;
     if (buffered > this.maxBufferedSend) {
       const generation = this.streamGeneration;
@@ -1184,15 +1254,11 @@ export class SendspinSession {
         // Skip if the socket closed or the stream was cleared/ended while this
         // frame waited — otherwise a stale pre-seek frame would jump the queue.
         if (this.ws.readyState !== WebSocket.OPEN || this.streamGeneration !== generation) return;
-        const ts = frame.timestampUs ?? serverNowUs();
-        const header = packBinaryHeaderRaw(BinaryMessageType.AUDIO_CHUNK, ts);
-        this.sendBinary(Buffer.concat([header, frame.data]));
+        this.sendBinary(build(), options);
       }, 5);
       return;
     }
-    const ts = frame.timestampUs ?? serverNowUs();
-    const header = packBinaryHeaderRaw(BinaryMessageType.AUDIO_CHUNK, ts);
-    this.sendBinary(Buffer.concat([header, frame.data]));
+    this.sendBinary(build(), options);
   }
 
   sendServerCommand(payload: ServerCommandPayload): void;
@@ -1745,7 +1811,7 @@ export class SendspinSession {
     return { groupId: fallback, groupName: fallback };
   }
 
-  private sendBinary(buf: Buffer, options: { allowDrop?: boolean } = {}): void {
+  private sendBinary(buf: Buffer, options: { allowDrop?: boolean; stampSendAhead?: boolean } = {}): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     const buffered = this.ws.bufferedAmount;
     if (options.allowDrop === true && buffered > this.maxBufferedSend) {
@@ -1754,6 +1820,10 @@ export class SendspinSession {
       this.lastBackpressureTs = Date.now();
       this.backpressureEvents.push(this.lastBackpressureTs);
       return;
+    }
+    if (options.stampSendAhead) {
+      // As late as we can take it: nothing but encryption stands between this and the wire.
+      stampSendAhead(buf, serverNowUs());
     }
     if (this.transport) {
       // The role type byte is already the first byte of `buf`, which is exactly the

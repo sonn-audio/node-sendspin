@@ -314,6 +314,15 @@ export class SendspinCore {
     this.getSession(clientId)?.sendArtwork(channel, imageData);
   }
 
+  /**
+   * Header bytes in front of each player audio chunk for this client (13 for an
+   * rc1 peer, 9 for a legacy one), or null when it is not connected. A count of
+   * bytes against the player's `buffer_capacity` must include them.
+   */
+  getAudioHeaderSize(clientId: string): number | null {
+    return this.getSession(clientId)?.getAudioHeaderSize() ?? null;
+  }
+
   sendVisualizerStreamStart(clientId: string, config?: Record<string, any>): void {
     this.getSession(clientId)?.sendVisualizerStreamStart(config);
   }
