@@ -2,6 +2,8 @@ import { performance } from 'node:perf_hooks';
 import WebSocket from 'ws';
 
 import {
+  ArtworkChannel,
+  ArtworkSource,
   AudioCodec,
   BinaryMessageType,
   ClientCommandMessage,
@@ -14,6 +16,8 @@ import {
   ClientHelloSourceSupport,
   ClientHelloVisualizerSupport,
   ClientOutboundMessage,
+  ClientStateArtwork,
+  ClientStateArtworkChannel,
   ClientStateMessage,
   ClientStatePayload,
   ClientTimeMessage,
@@ -24,6 +28,7 @@ import {
   GroupUpdateServerMessage,
   GroupUpdateServerPayload,
   MediaCommand,
+  PictureFormat,
   PlayerCommand,
   PlayerStatePayload,
   RoleName,
@@ -53,6 +58,11 @@ import {
   STREAM_END_ROLE_FAMILIES,
 } from './types.js';
 import {
+  ARTWORK_ANNOUNCE_SIZE,
+  ARTWORK_FLAG_ANNOUNCE,
+  ARTWORK_FLAG_CANCEL,
+  ARTWORK_MAX_MESSAGE_SIZE,
+  ARTWORK_RESERVED_FLAGS,
   BINARY_HEADER_SIZE,
   PLAYER_AUDIO_HEADER_SIZE,
   packBinaryHeaderRaw,
@@ -89,7 +99,36 @@ export type AudioChunkCallback = (
 ) => void;
 export type DisconnectCallback = () => void;
 export type ServerCommandCallback = (payload: ServerCommandPayload) => void;
+/**
+ * A complete artwork image on `channel` (0-3), to show at `timestampUs` (server
+ * clock). An empty `image` clears the channel; so does the artwork stream ending.
+ */
+export type ArtworkCallback = (channel: number, image: Buffer, timestampUs: number) => void;
 export type SourceCommandCallback = (payload: SourceCommandPayload) => void;
+
+/** Why `payload` is a malformed rc1 artwork message, or null when it is well formed. */
+function malformedArtworkMessage(payload: Buffer): string | null {
+  const length = payload.length;
+  if (length < 2 || length > ARTWORK_MAX_MESSAGE_SIZE) return `length ${length} outside 2-${ARTWORK_MAX_MESSAGE_SIZE}`;
+  const flags = payload[1];
+  if (flags & ARTWORK_RESERVED_FLAGS) return `flags 0x${flags.toString(16)} set reserved bits`;
+  if (flags & ARTWORK_FLAG_ANNOUNCE && flags & ARTWORK_FLAG_CANCEL) return 'announce and cancel flags both set';
+  if (flags & ARTWORK_FLAG_ANNOUNCE && length !== ARTWORK_ANNOUNCE_SIZE) return `announce of ${length} bytes`;
+  if (flags & ARTWORK_FLAG_CANCEL && length !== 2) return `cancel of ${length} bytes`;
+  return null;
+}
+
+/** A pre-rc1 hello artwork channel as an rc1 `client/state` channel. */
+function artworkStateChannel(channel: ArtworkChannel): ClientStateArtworkChannel {
+  if (channel.source === ArtworkSource.NONE) return { source: 'none' };
+  return {
+    source: channel.source,
+    // bmp was removed in rc1 (#168); png is the lossless format left.
+    format: channel.format === PictureFormat.JPEG ? 'jpeg' : 'png',
+    width: channel.media_width,
+    height: channel.media_height,
+  };
+}
 
 /** Round and clamp a reported duration to 0..max ms. */
 function clampMs(value: number, max: number): number {
@@ -123,7 +162,14 @@ export class AudioFormat {
 export interface SendspinClientOptions {
   deviceInfo?: ClientHelloPayload['device_info'];
   playerSupport?: ClientHelloPlayerSupport;
+  /**
+   * Artwork channels as a pre-rc1 hello declares them. An rc1 server gets them in
+   * `client/state` instead, derived from these (`media_width`/`media_height` as
+   * `width`/`height`; `bmp`, removed in rc1, as `png`) unless `artworkState` is set.
+   */
   artworkSupport?: ClientHelloArtworkSupport;
+  /** Artwork channels as rc1 `client/state` declares them (#195); a pre-rc1 hello gets them derived. */
+  artworkState?: ClientStateArtwork;
   visualizerSupport?: ClientHelloVisualizerSupport;
   sourceSupport?: ClientHelloSourceSupport;
   /** @deprecated Pre-rc1 name of {@link outputDelayMs}; used when that is unset. */
@@ -198,6 +244,16 @@ export class SendspinClient {
   private readonly deviceInfo?: ClientHelloPayload['device_info'];
   private readonly playerSupport?: ClientHelloPlayerSupport;
   private readonly artworkSupport?: ClientHelloArtworkSupport;
+  /** The artwork channels this client wants, as rc1 `client/state` carries them. */
+  private artworkChannels: ClientStateArtworkChannel[] = [];
+  private artworkStreamActive = false;
+  /** Images being received, by channel (rc1 announce/part transfers). */
+  private artworkPending = new Map<number, { timestampUs: number; totalSize: number; parts: Buffer[]; received: number }>();
+  /** The channel whose transfer is in flight; only one may be, across channels. */
+  private artworkInFlight: number | null = null;
+  /** Channels currently showing an image, which a stream end clears. */
+  private artworkShown = new Set<number>();
+  private artworkCallbacks = new Set<ArtworkCallback>();
   private readonly visualizerSupport?: ClientHelloVisualizerSupport;
   private readonly sourceSupport?: ClientHelloSourceSupport;
 
@@ -262,8 +318,8 @@ export class SendspinClient {
     if (roles.includes(Roles.PLAYER) && !options.playerSupport) {
       throw new Error('playerSupport is required when PLAYER role is specified');
     }
-    if (roles.includes(Roles.ARTWORK) && !options.artworkSupport) {
-      throw new Error('artworkSupport is required when ARTWORK role is specified');
+    if (roles.includes(Roles.ARTWORK) && !options.artworkSupport && !options.artworkState) {
+      throw new Error('artworkSupport or artworkState is required when ARTWORK role is specified');
     }
     if (roles.includes(Roles.SOURCE) && !options.sourceSupport) {
       throw new Error('sourceSupport is required when SOURCE role is specified');
@@ -275,6 +331,8 @@ export class SendspinClient {
     this.deviceInfo = options.deviceInfo;
     this.playerSupport = options.playerSupport;
     this.artworkSupport = options.artworkSupport;
+    this.artworkChannels = options.artworkState?.channels.map((channel) => ({ ...channel }))
+      ?? (options.artworkSupport?.channels ?? []).map(artworkStateChannel);
     this.visualizerSupport = options.visualizerSupport;
     this.sourceSupport = options.sourceSupport;
     this.initialVolume = options.initialVolume ?? 100;
@@ -513,6 +571,17 @@ export class SendspinClient {
     await this.sendFullState();
   }
 
+  /**
+   * Change the artwork channels this client wants (rc1 `client/state`, #195). The
+   * server answers with a new artwork `stream/start` when its configuration
+   * changes. A pre-rc1 server cannot be told after the hello.
+   */
+  async setArtworkChannels(channels: ClientStateArtworkChannel[]): Promise<void> {
+    this.artworkChannels = channels.map((channel) => ({ ...channel }));
+    if (this.legacyWire || !this.initialStateSent || !this.isConnected) return;
+    await this.sendFullState();
+  }
+
   /** Report availability: `false` while something else uses the output (an HDMI input, local playback). */
   async sendAvailable(available: boolean): Promise<void> {
     if (!this.isConnected) throw new Error('Client is not connected');
@@ -544,6 +613,7 @@ export class SendspinClient {
   private buildFullState(): ClientStatePayload {
     const payload: ClientStatePayload = { available: this.available };
     if (this.isRoleActive('player')) payload.player = this.fullPlayerState();
+    if (this.isRoleActive('artwork')) payload.artwork = { channels: this.artworkChannels.map((c) => ({ ...c })) };
     return payload;
   }
 
@@ -655,6 +725,12 @@ export class SendspinClient {
   addAudioChunkListener(callback: AudioChunkCallback): () => void {
     this.audioChunkCallbacks.add(callback);
     return () => this.audioChunkCallbacks.delete(callback);
+  }
+
+  /** Artwork images as they complete; see {@link ArtworkCallback}. */
+  addArtworkListener(callback: ArtworkCallback): () => void {
+    this.artworkCallbacks.add(callback);
+    return () => this.artworkCallbacks.delete(callback);
   }
 
   addDisconnectListener(callback: DisconnectCallback): () => void {
@@ -892,7 +968,7 @@ export class SendspinClient {
       // We do not pair, so the honest answers are "no trust" and "unpaired welcome".
       ...(encrypted ? { unpaired_access: { enabled: true } } : {}),
       ['player@v1_support']: this.roles.includes(Roles.PLAYER) ? this.playerSupport : undefined,
-      ['artwork@v1_support']: this.roles.includes(Roles.ARTWORK) ? this.artworkSupport : undefined,
+      ['artwork@v1_support']: this.roles.includes(Roles.ARTWORK) ? this.legacyArtworkSupport() : undefined,
       // `Roles.VISUALIZER` is `visualizer@v1`, so its support object belongs under the
       // versioned key; the draft key would have the server parse it as the other wire.
       ['visualizer@v1_support']: this.roles.includes(Roles.VISUALIZER)
@@ -903,6 +979,19 @@ export class SendspinClient {
         : undefined,
       ['source@v1_support']: this.roles.includes(Roles.SOURCE) ? this.sourceSupport : undefined,
     } as ClientHelloPayload;
+  }
+
+  /** The hello artwork object for a pre-rc1 server: as given, or derived from `artworkState`. */
+  private legacyArtworkSupport(): ClientHelloArtworkSupport {
+    if (this.artworkSupport) return this.artworkSupport;
+    return {
+      channels: this.artworkChannels.map((channel) => ({
+        source: channel.source as ArtworkSource,
+        format: (channel.format ?? 'jpeg') as PictureFormat,
+        media_width: channel.width ?? 0,
+        media_height: channel.height ?? 0,
+      })),
+    };
   }
 
   private async sendTimeMessage(): Promise<void> {
@@ -1030,18 +1119,19 @@ export class SendspinClient {
   }
 
   private handleBinaryMessage(payload: Buffer): void {
-    let header;
-    try {
-      header = unpackBinaryHeader(payload);
-    } catch (err) {
+    if (!payload.length) return;
+    const messageType = payload[0];
+
+    if (messageType >= BinaryMessageType.ARTWORK_CHANNEL_0 && messageType <= BinaryMessageType.ARTWORK_CHANNEL_3) {
+      this.handleArtworkMessage(messageType - BinaryMessageType.ARTWORK_CHANNEL_0, payload);
       return;
     }
 
-    const messageType = header.messageType;
-    if (!this.streamActive) return;
-
     if (messageType === BinaryMessageType.AUDIO_CHUNK) {
+      if (!this.streamActive) return;
       if (this.legacyWire) {
+        if (payload.length < BINARY_HEADER_SIZE) return;
+        const header = unpackBinaryHeader(payload);
         this.handleAudioChunk(header.timestampUs, payload.subarray(BINARY_HEADER_SIZE));
         return;
       }
@@ -1050,6 +1140,91 @@ export class SendspinClient {
       const audio = unpackPlayerAudioHeader(payload);
       this.handleAudioChunk(audio.timestampUs, payload.subarray(PLAYER_AUDIO_HEADER_SIZE), audio.sendAheadUs);
     }
+  }
+
+  /**
+   * One artwork message on `channel`.
+   *
+   * rc1 (roles/artwork/v1.md, #188): a 14-byte announce `[type][0x02][timestamp
+   * int64][total_size uint32]`, parts `[type][0x00][data]`, and a 2-byte cancel
+   * `[type][0x01]`; one transfer in flight across all channels. A malformed message
+   * or sequence is a protocol error and closes the connection, checked even
+   * before the stream is active, as the spec requires. A pre-rc1 server sends the
+   * whole image in one `[type][timestamp int64][image]` message, empty to clear.
+   */
+  private handleArtworkMessage(channel: number, payload: Buffer): void {
+    if (this.legacyWire) {
+      if (!this.artworkStreamActive || payload.length < BINARY_HEADER_SIZE) return;
+      const header = unpackBinaryHeader(payload);
+      this.showArtwork(channel, Buffer.from(payload.subarray(BINARY_HEADER_SIZE)), header.timestampUs);
+      return;
+    }
+    const malformed = malformedArtworkMessage(payload);
+    if (malformed) {
+      this.closeOnProtocolError(`malformed artwork message: ${malformed}`);
+      return;
+    }
+    if (!this.artworkStreamActive) return;
+    const flags = payload[1];
+    if (flags & ARTWORK_FLAG_CANCEL) {
+      this.discardPendingArtwork(channel);
+      return;
+    }
+    if (flags & ARTWORK_FLAG_ANNOUNCE) {
+      if (this.artworkInFlight !== null) {
+        this.closeOnProtocolError('artwork announce while a transfer is in flight');
+        return;
+      }
+      const timestampUs = Number(payload.readBigInt64BE(2));
+      const totalSize = payload.readUInt32BE(10);
+      this.discardPendingArtwork(channel);
+      if (totalSize === 0) {
+        this.showArtwork(channel, Buffer.alloc(0), timestampUs);
+        return;
+      }
+      this.artworkPending.set(channel, { timestampUs, totalSize, parts: [], received: 0 });
+      this.artworkInFlight = channel;
+      return;
+    }
+    const pending = this.artworkPending.get(channel);
+    if (this.artworkInFlight !== channel || !pending) {
+      this.closeOnProtocolError(`artwork part on channel ${channel} with no transfer in flight there`);
+      return;
+    }
+    const data = payload.subarray(2);
+    pending.received += data.length;
+    if (pending.received > pending.totalSize) {
+      this.closeOnProtocolError('artwork part extends past total_size');
+      return;
+    }
+    pending.parts.push(Buffer.from(data));
+    if (pending.received === pending.totalSize) {
+      this.artworkPending.delete(channel);
+      this.artworkInFlight = null;
+      this.showArtwork(channel, Buffer.concat(pending.parts), pending.timestampUs);
+    }
+  }
+
+  private discardPendingArtwork(channel: number): void {
+    this.artworkPending.delete(channel);
+    if (this.artworkInFlight === channel) this.artworkInFlight = null;
+  }
+
+  private showArtwork(channel: number, image: Buffer, timestampUs: number): void {
+    if (image.length) this.artworkShown.add(channel);
+    else this.artworkShown.delete(channel);
+    for (const cb of [...this.artworkCallbacks]) {
+      try {
+        cb(channel, image, timestampUs);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** The server broke the protocol: the spec has the client close the connection. */
+  private closeOnProtocolError(_reason: string): void {
+    void this.disconnect();
   }
 
   /**
@@ -1132,21 +1307,33 @@ export class SendspinClient {
   }
 
   private async handleStreamStart(message: StreamStartMessage): Promise<void> {
-    const player = message.payload.player;
-    if (!player) return;
+    const { player, artwork } = message.payload;
+    let started = false;
 
-    const isFormatUpdate = this.streamActive && this.currentPlayer;
-    this.streamActive = true;
-
-    const pcmFormat = new PCMFormat(player.sample_rate, player.channels, player.bit_depth);
-    const codecHeader = player.codec_header ? Buffer.from(player.codec_header, 'base64') : undefined;
-    this.configureAudioOutput(new AudioFormat(player.codec, pcmFormat, codecHeader));
-    this.currentPlayer = player;
-
-    if (!isFormatUpdate) {
-      this.notifyStreamStart(message);
-      await this.sendTimeMessage();
+    if (artwork) {
+      // A new configuration replaces the stream's; a transfer under the old one is dropped.
+      if (this.artworkStreamActive) {
+        for (const channel of [...this.artworkPending.keys()]) this.discardPendingArtwork(channel);
+      }
+      started ||= !this.artworkStreamActive;
+      this.artworkStreamActive = true;
     }
+
+    if (player) {
+      const isFormatUpdate = this.streamActive && this.currentPlayer;
+      this.streamActive = true;
+      const pcmFormat = new PCMFormat(player.sample_rate, player.channels, player.bit_depth);
+      const codecHeader = player.codec_header ? Buffer.from(player.codec_header, 'base64') : undefined;
+      this.configureAudioOutput(new AudioFormat(player.codec, pcmFormat, codecHeader));
+      this.currentPlayer = player;
+      if (!isFormatUpdate) {
+        this.notifyStreamStart(message);
+        await this.sendTimeMessage();
+        return;
+      }
+    }
+
+    if (started) this.notifyStreamStart(message);
   }
 
   private handleStreamClear(message: StreamClearMessage): void {
@@ -1170,6 +1357,13 @@ export class SendspinClient {
       this.streamActive = false;
       this.currentPlayer = undefined;
       this.currentAudioFormat = undefined;
+    }
+    if (!families || families.includes('artwork')) {
+      // rc1: on an artwork stream/end the client clears its images and drops pending ones.
+      this.artworkStreamActive = false;
+      for (const channel of [...this.artworkPending.keys()]) this.discardPendingArtwork(channel);
+      this.artworkInFlight = null;
+      for (const channel of [...this.artworkShown].sort()) this.showArtwork(channel, Buffer.alloc(0), 0);
     }
   }
 
@@ -1358,6 +1552,10 @@ export class SendspinClient {
     this.streamActive = false;
     this.currentAudioFormat = undefined;
     this.currentPlayer = undefined;
+    this.artworkStreamActive = false;
+    this.artworkPending.clear();
+    this.artworkInFlight = null;
+    this.artworkShown.clear();
     this.notifyDisconnect();
   }
 }
