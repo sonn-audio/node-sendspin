@@ -581,8 +581,10 @@ export class SendspinClient {
    *
    * On an rc1 connection it carries every active role's full object (just
    * `available` when no role has one), and goes out once anything was activated.
-   * A pre-rc1 connection gets what it always got: the player's volume and mute
-   * with both availability spellings.
+   * A pre-rc1 connection gets the initial player state the pre-rc1 spec asked for:
+   * volume and mute, `static_delay_ms`, `required_lead_time_ms` and
+   * `min_buffer_ms`, and `supported_commands` (`set_static_delay` alone, the only
+   * state-level command then), with both availability spellings.
    */
   private async sendInitialState(): Promise<void> {
     if (this.legacyWire) {
@@ -591,6 +593,10 @@ export class SendspinClient {
           state: ClientStateType.SYNCHRONIZED,
           volume: this.playerState.volume,
           muted: this.playerState.muted,
+          static_delay_ms: Math.round(this.outputDelayUs / 1000),
+          required_lead_time_ms: Math.round(this.requiredLeadTimeMs),
+          min_buffer_ms: Math.round(this.minBufferMs),
+          supported_commands: this.legacyStateCommands(),
         });
       }
     } else if (this.activeRoles.length) {
@@ -699,6 +705,15 @@ export class SendspinClient {
     const payload = this.buildFullState();
     await this.sendMessage({ type: 'client/state', payload });
     if (payload.player) this.reportedPlayerCommands = payload.player.supported_commands ?? [];
+  }
+
+  /**
+   * The state-level player commands of the pre-rc1 wire: `set_static_delay`, if
+   * the delay command is offered. Pre-rc1 servers refuse a state naming any other
+   * (aiosendspin 9 validates the list), and take volume and mute from the hello.
+   */
+  private legacyStateCommands(): PlayerCommand[] {
+    return this.stateSupportedCommands.includes(PlayerCommand.SET_OUTPUT_DELAY) ? [PlayerCommand.SET_STATIC_DELAY] : [];
   }
 
   /** A pre-rc1 `client/state`, exactly as this client always sent it. */
@@ -1618,7 +1633,7 @@ export class SendspinClient {
        * ignored, as the spec has clients do.
        */
       const offered: string[] = this.legacyWire
-        ? (this.playerSupport?.supported_commands ?? [])
+        ? [...(this.playerSupport?.supported_commands ?? []), ...this.legacyStateCommands()]
         : this.reportedPlayerCommands;
       if (!offered.includes(payload.player.command)) {
         const { player: _ignored, ...rest } = payload;
