@@ -578,7 +578,8 @@ export class SendspinSession {
   ) {
     this.hooks = hooks;
     this.security = security;
-    this.serverName = serverInfo.name;
+    // messaging.md `server/hello`: at most 64 bytes of UTF-8, the same cap as a group name (#339).
+    this.serverName = truncateUtf8(serverInfo.name, 64);
     this.sourceCodecs = serverInfo.sourceCodecs
       ? [...new Set<AudioCodec>([AudioCodec.PCM, AudioCodec.FLAC, ...serverInfo.sourceCodecs])]
       : null;
