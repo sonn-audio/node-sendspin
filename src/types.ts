@@ -265,6 +265,8 @@ export interface SourceCommandPayload {
   command?: SourceCommand;
   control?: SourceControl;
   vad?: SourceVadSettings;
+  /** With `stop` only (1.0.0-rc2, #362): the server does not accept the announced format. */
+  unsupported_format?: boolean;
 }
 
 export interface SourceClientCommandPayload {

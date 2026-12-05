@@ -380,6 +380,15 @@ export interface SendspinSessionHooks {
   /** A source client ended its input stream via `client_stream/end`. */
   onSourceStreamEnd?: (session: SendspinSession) => void;
   /**
+   * Whether the host takes the input format a source announced. Answering false
+   * has the session send the source `stop` with `unsupported_format: true`
+   * (1.0.0-rc2, #362), drop that stream's audio, and ask for the input again in
+   * one of the formats every server accepts; {@link onSourceStreamStart} fires
+   * only for a format the host took. Unset, every format is taken. A legacy
+   * (pre-rc1) source knows no such stop and is not asked.
+   */
+  acceptSourceFormat?: (session: SendspinSession, format: SendspinSourceStreamFormat) => boolean;
+  /**
    * The visualizer client renegotiated its stream via `stream/request-format`.
    * The new config has already been echoed back in a fresh `stream/start`; the
    * consumer needs it to re-pace or re-shape what it feeds in.
@@ -534,6 +543,12 @@ export class SendspinSession {
   private sourceStateReceived = false;
   /** A source `start` went out and no input stream has opened on it yet. */
   private sourceStartSent = false;
+  /** The host asked for the source's input (a `start`) and has not stopped it since. */
+  private sourceHostStarted = false;
+  /** The open input stream is in a format the host turned down; its audio is dropped. */
+  private sourceFormatRefused = false;
+  /** `unsupported_format` stops sent since the source last announced a format the host took. */
+  private unsupportedFormatStops = 0;
   private readonly serverId: string;
 
   private hooks: SendspinSessionHooks = {};
@@ -1132,6 +1147,8 @@ export class SendspinSession {
       if (!this.roles.includes(Roles.SOURCE)) {
         return;
       }
+      // The audio of a stream whose format was refused is no stream the host knows of.
+      if (this.sourceFormatRefused) return;
       const chunk = buf.subarray(BINARY_HEADER_SIZE);
       if (this.hooks.onSourceAudio) {
         this.hooks.onSourceAudio(this, { timestampUs: header.timestampUs, data: chunk });
@@ -1846,9 +1863,37 @@ export class SendspinSession {
       bitDepth: source.bit_depth,
       ...(typeof source.codec_header === 'string' ? { codecHeader: source.codec_header } : {}),
     };
+    const openForHost = this.sourceStreamFormat !== null && !this.sourceFormatRefused;
     this.sourceStreamFormat = format;
     this.sourceStartSent = false;
+    if (!this.legacyWire && this.hooks.acceptSourceFormat && !this.hooks.acceptSourceFormat(this, { ...format })) {
+      this.refuseSourceFormat(format, openForHost);
+      return;
+    }
+    this.sourceFormatRefused = false;
+    this.unsupportedFormatStops = 0;
     this.hooks.onSourceStreamStart?.(this, format);
+  }
+
+  /**
+   * Turn down a format the host cannot take (roles/source/v1.md, 1.0.0-rc2 #362).
+   *
+   * While the source role is active, a server that does not accept an announced
+   * format MUST send `stop` with `unsupported_format: true`; the source then
+   * announces one of the formats every server accepts. The audio of the refused
+   * stream is dropped, and the host hears of the stream only once it is in a
+   * format it takes. The `start` again comes from {@link handleClientStreamEnd}.
+   */
+  private refuseSourceFormat(format: SendspinSourceStreamFormat, wasOpenForHost: boolean): void {
+    this.sourceFormatRefused = true;
+    this.unsupportedFormatStops += 1;
+    this.flagNoncompliance(
+      `source announced a format the server does not take: ${format.codec} ${format.sampleRate} Hz `
+      + `${format.bitDepth}-bit ${format.channels} ch`,
+    );
+    this.sendJson({ type: 'server/command', payload: { source: { command: SourceCommand.STOP, unsupported_format: true } } });
+    // A stream the host was reading changed to a format it cannot read: for the host it ends here.
+    if (wasOpenForHost) this.hooks.onSourceStreamEnd?.(this);
   }
 
   private handleClientStreamEnd(payload?: { roles?: unknown }): void {
@@ -1856,6 +1901,18 @@ export class SendspinSession {
     // Spec main (#337): an end naming roles ends only those; omitted, it ends them all.
     if (Array.isArray(payload?.roles) && !payload.roles.some((r) => String(r).split('@')[0] === 'source')) return;
     this.sourceStreamFormat = null;
+    if (this.sourceFormatRefused) {
+      this.sourceFormatRefused = false;
+      /*
+       * rc2 (#362): a server that still wants the input SHOULD send `start` again once
+       * the `client-stream/end` after an `unsupported_format` stop arrives, and SHOULD
+       * NOT after a second such stop. Still wanted means the host has not stopped it.
+       */
+      if (this.sourceHostStarted && this.unsupportedFormatStops < 2) {
+        this.sendServerCommand({ source: { command: SourceCommand.START } });
+      }
+      return;
+    }
     this.hooks.onSourceStreamEnd?.(this);
   }
 
@@ -2339,8 +2396,10 @@ export class SendspinSession {
     if (request.command === SourceCommand.STOP) {
       this.pendingSourceStart = null;
       this.sourceStartSent = false;
+      this.sourceHostStarted = false;
     }
     if (request.command !== SourceCommand.START) return request;
+    this.sourceHostStarted = true;
     if (this.sourceStartAllowed()) {
       this.raisePlayback();
       this.sourceStartSent = true;
