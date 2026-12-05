@@ -70,6 +70,7 @@ import {
   isUndefinedField,
 } from '../types.js';
 import { serverNowUs } from './clock.js';
+import { sendspinGroupId } from './group-id.js';
 import { PlayerBufferTracker } from './buffer-tracker.js';
 import { unnameableMediaCommands } from './peer-compat.js';
 import {
@@ -2345,6 +2346,11 @@ export class SendspinSession {
    * session still reports it as paused to its host), an omitted id or name is the
    * last one sent, and the name is cut to 64 bytes of UTF-8 (#339). A legacy peer
    * gets the arguments as given.
+   *
+   * `groupId` may be the host's own key for the group: anything that is not already
+   * 43 base64url characters goes out as the random id {@link sendspinGroupId} keeps
+   * for it (1.0.0-rc2, #340), since a current client closes the connection on any
+   * other `group_id`. A legacy peer takes any string, so it gets the same id.
    */
   sendGroupUpdate(playbackState: PlaybackStateType, groupId?: string, groupName?: string): void {
     if (!this.ready) return;
@@ -2354,7 +2360,7 @@ export class SendspinSession {
         type: 'group/update',
         payload: {
           playback_state: playbackState,
-          group_id: groupId,
+          group_id: groupId === undefined ? undefined : sendspinGroupId(groupId),
           group_name: groupName,
         },
       };
@@ -2363,7 +2369,7 @@ export class SendspinSession {
     }
     const fallback = this.lastGroup ?? this.getDefaultGroupInfo();
     const group = {
-      groupId: groupId ?? fallback.groupId,
+      groupId: sendspinGroupId(groupId ?? fallback.groupId),
       groupName: truncateUtf8(groupName ?? fallback.groupName, 64),
     };
     this.lastGroup = group;
@@ -3126,19 +3132,21 @@ export class SendspinSession {
     this.identified = true;
   }
 
+  /**
+   * The group a client is in before the host says otherwise: on its own.
+   *
+   * The key is the host's (the `player` or `zone` the connection was opened for,
+   * else the client), turned into a spec id by {@link sendGroupUpdate}; the name is
+   * the client's own (the server's when it has none), which is what a solo group is called.
+   */
   private getDefaultGroupInfo(): { groupId: string; groupName: string } {
-    if (this.connectionMeta.playerId) {
-      return {
-        groupId: this.connectionMeta.playerId,
-        groupName: this.connectionMeta.playerId,
-      };
-    }
-    if (typeof this.connectionMeta.zoneId === 'number') {
-      const id = `zone-${this.connectionMeta.zoneId}`;
-      return { groupId: id, groupName: id };
-    }
-    const fallback = this.clientId ?? 'sendspin';
-    return { groupId: fallback, groupName: fallback };
+    const key =
+      this.connectionMeta.playerId
+      ?? (typeof this.connectionMeta.zoneId === 'number' ? `zone-${this.connectionMeta.zoneId}` : null)
+      // Prefixed: under encryption the client id is itself 43 base64url characters,
+      // and a group id is the server's to choose, not the client's public key.
+      ?? `client:${this.clientId ?? 'sendspin'}`;
+    return { groupId: key, groupName: this.clientName || this.serverName };
   }
 
   private sendBinary(buf: Buffer, options: { allowDrop?: boolean; stampSendAhead?: boolean } = {}): void {
