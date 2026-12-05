@@ -193,6 +193,31 @@ function mergeRoleState(state: Record<string, unknown>, update: object, skip: re
   }
 }
 
+/** UTF-8 byte caps on metadata text (roles/metadata/v1.md, 1.0.0-rc2 #355). */
+const METADATA_TEXT_CAPS: Record<string, number> = { title: 255, artist: 255, album_artist: 255, album: 255 };
+const METADATA_ARTWORK_URL_CAP = 2048;
+
+/**
+ * A metadata update with every field inside the limits rc2 gives it.
+ *
+ * An over-long value is out of range, and rc2 (#347) has the receiver close the
+ * connection on one, so nothing over a cap may go out. Text is cut at a character
+ * boundary; a URL cut short points nowhere, so one over its cap is cleared
+ * instead; a track number below 1 is not one and is cleared too.
+ */
+function withinMetadataCaps<T extends Record<string, unknown>>(metadata: T): T {
+  const out: Record<string, unknown> = { ...metadata };
+  for (const [key, cap] of Object.entries(METADATA_TEXT_CAPS)) {
+    if (typeof out[key] === 'string') out[key] = truncateUtf8(out[key] as string, cap);
+  }
+  if (typeof out.artwork_url === 'string' && Buffer.byteLength(out.artwork_url, 'utf8') > METADATA_ARTWORK_URL_CAP) {
+    out.artwork_url = null;
+  }
+  if (typeof out.track === 'number' && !(Number.isInteger(out.track) && out.track >= 1)) out.track = null;
+  if (typeof out.year === 'number' && !Number.isInteger(out.year)) out.year = null;
+  return out as T;
+}
+
 /** Spec main (#344) caps on a client/hello. */
 const CLIENT_HELLO_MAX_BYTES = 16384;
 const CLIENT_HELLO_MAX_DEPTH = 10;
@@ -2400,6 +2425,9 @@ export class SendspinSession {
    * merged state and sends all of it each time, with no `null` (the rc1 fields
    * are not nullable) and no `repeat`/`shuffle`, which moved to the controller
    * object (#81) and are not metadata fields any more.
+   *
+   * Either way the fields are kept within their rc2 byte caps first (see
+   * {@link withinMetadataCaps}).
    */
   sendMetadata(metadata: {
     title?: string | null;
@@ -2419,6 +2447,7 @@ export class SendspinSession {
   }): void {
     if (!this.ready) return;
     if (!this.roles.includes(Roles.METADATA)) return;
+    metadata = withinMetadataCaps(metadata);
     if (this.legacyWire) {
       const message: ServerStateMessage = {
         type: 'server/state',
