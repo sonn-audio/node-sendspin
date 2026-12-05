@@ -203,13 +203,14 @@ export enum GoodbyeReason {
 }
 
 /**
- * Reasons a reconnect is pointless: the client is telling us it will not accept
- * this server as it stands, so retrying just produces the same refusal. `RESTART`
- * is deliberately absent — a restarting client is expected back.
+ * Goodbye reasons after which a server SHOULD NOT auto-reconnect (messaging.md
+ * `client/goodbye`): the client left for another server, its operator sent it
+ * away, or it will not accept this server as it stands. `RESTART` and, since
+ * 1.0.0-rc2 (#318), `SHUTDOWN` are absent: the server SHOULD auto-reconnect after
+ * those. `CONCURRENT_ATTEMPT` is absent too: the server MAY retry later.
  */
 export const TERMINAL_GOODBYE_REASONS: readonly GoodbyeReason[] = [
   GoodbyeReason.ANOTHER_SERVER,
-  GoodbyeReason.SHUTDOWN,
   GoodbyeReason.USER_REQUEST,
   GoodbyeReason.UNAUTHORIZED,
   GoodbyeReason.PAIRING_REQUIRED,
