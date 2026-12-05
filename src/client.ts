@@ -74,6 +74,7 @@ import {
   unpackPlayerAudioHeader,
 } from './binary.js';
 import { SendspinTimeFilter } from './time-filter.js';
+import { isSendspinGroupId } from './server/group-id.js';
 import {
   beginClientHandshake,
   PskCategory,
@@ -144,6 +145,9 @@ function artworkStateChannel(channel: ArtworkChannel): ClientStateArtworkChannel
     height: channel.media_height,
   };
 }
+
+/** The UUID group ids aiosendspin 10.x servers sent, before rc2 fixed the format. */
+const LEGACY_GROUP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Messages per time-sync burst: the spec's minimum. */
 const TIME_BURST_SIZE = 8;
@@ -1602,6 +1606,19 @@ export class SendspinClient {
   }
 
   private handleGroupUpdate(payload: GroupUpdateServerPayload): void {
+    /*
+     * 1.0.0-rc2 (#340): a `group_id` that is not 43 base64url characters is a protocol
+     * error. A UUID, as aiosendspin 10.x servers sent, is still taken (as aiosendspin's
+     * client does), and so is anything from a pre-rc1 server.
+     */
+    const groupId = (payload as { group_id?: unknown }).group_id;
+    if (
+      !this.legacyWire && groupId !== undefined
+      && !(typeof groupId === 'string' && (isSendspinGroupId(groupId) || LEGACY_GROUP_ID.test(groupId)))
+    ) {
+      this.closeOnProtocolError('group/update group_id is not 43 base64url characters');
+      return;
+    }
     for (const cb of [...this.groupCallbacks]) {
       try {
         cb(payload);
