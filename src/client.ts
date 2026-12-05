@@ -1178,30 +1178,35 @@ export class SendspinClient {
   }
 
   /**
-   * One burst (messaging.md "Clock Synchronization", spec main): at least 8
-   * `client/time` messages, each sent once the previous reply arrived, and only
-   * the measurement with the lowest `max_error` goes into the filter. A burst a
-   * server stops answering ends early with what it has.
+   * One burst (messaging.md "Clock Synchronization"): at least 8 `client/time`
+   * messages, each sent once the previous reply arrived, and only the measurement
+   * with the lowest `max_error` above 0 goes into the filter. A reply that does not
+   * come within the timeout ends the burst, and since 1.0.0-rc2 (#376) such a burst
+   * is not valid and feeds the filter nothing.
    */
   private async runTimeBurst(): Promise<void> {
     let best: TimeSample | null = null;
     for (let i = 0; i < TIME_BURST_SIZE && this.isConnected; i += 1) {
       const sample = await this.timeExchange(TIME_REPLY_TIMEOUT_MS);
-      if (!sample) break;
+      if (!sample) return;
       if (sample.maxError > 0 && (!best || sample.maxError < best.maxError)) best = sample;
     }
     if (!best || !this.isConnected) return;
     this.timeFilter.update(best.measurement, best.maxError, best.receivedUs);
-    if (this.timeFilter.isSynchronized) {
+    if (this.timeFilter.measurements >= 1) {
       const wake = this.timeSyncResolve;
       this.timeSyncResolve = undefined;
       wake?.();
     }
   }
 
-  /** Resolves true once the time filter has converged, false on timeout. */
+  /**
+   * Resolves true once the time filter holds a measurement, false on timeout: what a
+   * player or source waits for before its initial `client/state` (1.0.0-rc2, #357,
+   * "until its time filter's `count` is at least 1").
+   */
   private async waitForTimeSync(timeoutMs: number): Promise<boolean> {
-    if (this.timeFilter.isSynchronized) return true;
+    if (this.timeFilter.measurements >= 1) return true;
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         this.timeSyncResolve = undefined;
@@ -1209,7 +1214,7 @@ export class SendspinClient {
       }, timeoutMs);
       this.timeSyncResolve = () => {
         clearTimeout(timer);
-        resolve(this.timeFilter.isSynchronized);
+        resolve(this.timeFilter.measurements >= 1);
       };
     });
   }
