@@ -242,6 +242,12 @@ function jsonDepth(value: unknown, limit = 64): number {
   return 1 + deepest;
 }
 
+/**
+ * The most display bins a spectrum may ask for. roles/visualizer/v1.md lets a server
+ * bound `n_disp_bins` at 256 or more (1.0.0-rc2, #343); this is aiosendspin's bound.
+ */
+const VISUALIZER_MAX_DISP_BINS = 1024;
+
 /** Visualizer types rc1 defines; `pitch` (type 21) is reserved there (#195). */
 const RC1_VISUALIZER_TYPES: readonly VisualizerType[] = ['loudness', 'f_peak', 'spectrum', 'beat', 'peak'];
 
@@ -1674,6 +1680,10 @@ export class SendspinSession {
       rateMax = Math.min(rateMax, support.rate_max);
       spectrum = support.spectrum;
     }
+    if (types.includes('spectrum') && (spectrum?.n_disp_bins ?? 0) > VISUALIZER_MAX_DISP_BINS) {
+      // rc2 (#343): over the server's bound, `spectrum` is left out of the types.
+      types = types.filter((t) => t !== 'spectrum');
+    }
     const out: VisualizerStreamConfig = { types, rate_max: rateMax };
     if (types.includes('spectrum') && spectrum) out.spectrum = { ...spectrum };
     if (types.includes('beat')) out.tracks_downbeats = config.tracks_downbeats ?? false;
@@ -2945,6 +2955,8 @@ export class SendspinSession {
     if (!this.roles.includes(Roles.VISUALIZER)) return;
     // rc1: no visualizer data outside an active visualizer stream.
     if (!this.legacyWire && !this.activeStreams.has('visualizer')) return;
+    // rc2 (#343): none while the group is stopped, which on the wire includes paused (#346).
+    if (!this.legacyWire && this.playbackState !== PlaybackStateType.PLAYING) return;
     const ts = timestampUs ?? serverNowUs();
     this.sendBinary(Buffer.concat([packBinaryHeaderRaw(type, ts), payload]), { allowDrop: true });
   }
