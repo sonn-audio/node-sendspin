@@ -136,6 +136,13 @@ export interface SendspinServerInfo {
    * before: an rc1 source then falls back to `flac` or `pcm` by itself.
    */
   sourceCodecs?: AudioCodec[];
+  /**
+   * The largest artwork width or height this server renders, in pixels. A channel a
+   * client declares larger is scaled down to fit, keeping its aspect ratio, and
+   * `stream/start` announces the size sent (roles/artwork/v1.md, 1.0.0-rc2 #371).
+   * Defaults to 4096, as aiosendspin; the spec requires at least 512.
+   */
+  artworkMaxSidePx?: number;
 }
 
 /** Client-to-server types this session acts on; one of these without a payload object is malformed. */
@@ -356,6 +363,27 @@ type SendspinArtworkStreamChannel =
   | { source: 'none' }
   | { source: 'album' | 'artist'; format: 'jpeg' | 'png' | 'bmp'; width: number; height: number };
 
+/** The default for {@link SendspinServerInfo.artworkMaxSidePx}, and the floor the spec sets. */
+const ARTWORK_MAX_SIDE_DEFAULT = 4096;
+const ARTWORK_MAX_SIDE_FLOOR = 512;
+
+/**
+ * A channel no larger than `maxSide` on either side.
+ *
+ * roles/artwork/v1.md (1.0.0-rc2, #371): for a channel larger than it supports, the
+ * server uses the largest size it supports with the declared aspect ratio, rounded
+ * to whole pixels and at least 1 pixel per side.
+ */
+function capArtworkChannel(channel: SendspinArtworkChannel, maxSide: number): SendspinArtworkChannel {
+  if (channel.source === 'none' || Math.max(channel.width, channel.height) <= maxSide) return channel;
+  const scale = maxSide / Math.max(channel.width, channel.height);
+  return {
+    ...channel,
+    width: Math.max(1, Math.round(channel.width * scale)),
+    height: Math.max(1, Math.round(channel.height * scale)),
+  };
+}
+
 /** Below this many bytes queued on the socket, the next artwork part may go out. */
 const ARTWORK_DRAIN_BYTES = 64 * 1024;
 
@@ -536,6 +564,7 @@ export class SendspinSession {
   /** Activities declared in the last `server/activate`. */
   private declaredActivities: Array<'playback'> = [];
   private readonly serverName: string;
+  private readonly artworkMaxSide: number;
   private readonly sourceCodecs: AudioCodec[] | null;
   /** A source `start` asked for before rc1 allowed it, sent once a `client/state` does. */
   private pendingSourceStart: NonNullable<ServerCommandPayload['source']> | null = null;
@@ -598,6 +627,7 @@ export class SendspinSession {
     this.security = security;
     // messaging.md `server/hello`: at most 64 bytes of UTF-8, the same cap as a group name (#339).
     this.serverName = truncateUtf8(serverInfo.name, 64);
+    this.artworkMaxSide = Math.max(ARTWORK_MAX_SIDE_FLOOR, serverInfo.artworkMaxSidePx ?? ARTWORK_MAX_SIDE_DEFAULT);
     this.sourceCodecs = serverInfo.sourceCodecs
       ? [...new Set<AudioCodec>([AudioCodec.PCM, AudioCodec.FLAC, ...serverInfo.sourceCodecs])]
       : null;
@@ -1702,7 +1732,7 @@ export class SendspinSession {
         this.flagNoncompliance('client/state artwork channel needs a format and a positive width and height');
         return true;
       }
-      channels.push({ source, format, width, height });
+      channels.push(capArtworkChannel({ source, format, width, height }, this.artworkMaxSide));
     }
     const changed = JSON.stringify(channels) !== JSON.stringify(this.artworkChannels);
     this.artworkChannels = channels;
