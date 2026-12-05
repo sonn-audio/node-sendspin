@@ -104,6 +104,28 @@ export enum PlayerCommand {
   SET_STATIC_DELAY = 'set_static_delay',
   /** Set the player's output delay (1.0.0-rc1, #164); carries `output_delay_ms`. */
   SET_OUTPUT_DELAY = 'set_output_delay',
+  /** Store (or with no group, remove) the player's multichannel group (1.0.0-rc2, #365). */
+  SET_MULTICHANNEL_GROUP = 'set_multichannel_group',
+}
+
+/** Client-level commands a server may send in `server/command` (1.0.0-rc2, #364). */
+export enum ClientCommand {
+  /** Rename the client; carries `name`. */
+  SET_NAME = 'set_name',
+}
+
+/**
+ * A multichannel group: speakers that play the channels of one stream between them,
+ * a stereo pair or a surround set (roles/player/v1.md, 1.0.0-rc2 #365). Stored on
+ * every member, so any server finds it without the user setting it up again.
+ */
+export interface MultichannelGroup {
+  /** 32 bytes from a CSPRNG, base64url without padding (43 characters). */
+  id: string;
+  /** Friendly name, at most 64 bytes of UTF-8; absent when the group has none. */
+  name?: string;
+  /** What this player drives, 1-8 entries in the order of the channels of its stream. */
+  speakers: Array<{ channel: string }>;
 }
 
 export enum MediaCommand {
@@ -129,6 +151,8 @@ export enum MediaCommand {
 export enum SourceCommand {
   START = 'start',
   STOP = 'stop',
+  /** Name the input (1.0.0-rc2, #366); carries `name`, an empty one removes it. */
+  SET_NAME = 'set_name',
 }
 
 export enum SourceControl {
@@ -267,6 +291,8 @@ export interface SourceCommandPayload {
   vad?: SourceVadSettings;
   /** With `stop` only (1.0.0-rc2, #362): the server does not accept the announced format. */
   unsupported_format?: boolean;
+  /** With `set_name` only (1.0.0-rc2, #366): the input's new name; empty removes it. */
+  name?: string;
 }
 
 export interface SourceClientCommandPayload {
@@ -504,6 +530,8 @@ export interface PlayerStatePayload {
   supported_commands?: PlayerCommand[];
   /** The format the player currently prefers, one of its `supported_formats` (1.0.0-rc1, #195). */
   format?: SupportedAudioFormat;
+  /** The multichannel group the player is a member of (1.0.0-rc2, #365); absent when none. */
+  multichannel_group?: MultichannelGroup;
 }
 
 export interface SourceStatePayload {
@@ -511,9 +539,23 @@ export interface SourceStatePayload {
   state?: SourceStateType;
   level?: number;
   signal?: SourceSignalType;
+  /** Commands the source takes besides start and stop: 'set_name' (1.0.0-rc2, #366). */
+  supported_commands?: string[];
+  /** The input's name, such as "Record player" (1.0.0-rc2, #366); absent while it has none. */
+  name?: string;
+}
+
+/** `client/state` client object (1.0.0-rc2, #364): client-level commands and the current name. */
+export interface ClientLevelState {
+  /** Client-level commands the server may send on this connection: 'set_name'. */
+  supported_commands: string[];
+  /** The client's current name; replaces the one in `client/hello`. */
+  name: string;
 }
 
 export interface ClientStatePayload {
+  /** Client-level state (1.0.0-rc2, #364), sent by a client that takes a client-level command. */
+  client?: ClientLevelState;
   /**
    * Whether the client is available to take part in playback.
    *
@@ -784,9 +826,19 @@ export interface PlayerCommandPayload {
   static_delay_ms?: number;
   /** Output delay in milliseconds (0-5000), only valid when command is `set_output_delay`. */
   output_delay_ms?: number;
+  /** With `set_multichannel_group` only: the group to store; left out, the stored one is removed. */
+  multichannel_group?: MultichannelGroup;
+}
+
+/** A client-level command (1.0.0-rc2, #364). */
+export interface ClientLevelCommandPayload {
+  command: ClientCommand;
+  /** With `set_name`: the new name, at most 64 bytes of UTF-8. */
+  name?: string;
 }
 
 export interface ServerCommandPayload {
+  client?: ClientLevelCommandPayload;
   player?: PlayerCommandPayload;
   source?: SourceCommandPayload;
 }

@@ -24,6 +24,9 @@ import {
   ClientHelloSourceSupport,
   ClientStreamStartMessage,
   ClientStreamStartSource,
+  ClientCommand,
+  ClientLevelCommandPayload,
+  MultichannelGroup,
   SupportedAudioFormat,
   SourceControl,
   SourceFormat,
@@ -71,7 +74,13 @@ import {
 } from '../types.js';
 import { serverNowUs } from './clock.js';
 import { sendspinGroupId } from './group-id.js';
-import { commandRangeError, helloRangeError, sourceFormatRangeError, stateRangeError } from './ranges.js';
+import {
+  commandRangeError,
+  helloRangeError,
+  multichannelGroupRangeError,
+  sourceFormatRangeError,
+  stateRangeError,
+} from './ranges.js';
 import { PlayerBufferTracker } from './buffer-tracker.js';
 import { unnameableMediaCommands } from './peer-compat.js';
 import {
@@ -314,6 +323,11 @@ export interface SendspinPlayerStateUpdate {
   outputDelayMs?: number;
   requiredLeadTimeMs?: number;
   minBufferMs?: number;
+  /**
+   * The multichannel group the player reports being a member of (1.0.0-rc2, #365),
+   * as of its latest player object; null when it is in none.
+   */
+  multichannelGroup?: MultichannelGroup | null;
 }
 
 export interface SendspinGroupCommand {
@@ -334,6 +348,10 @@ export interface SendspinSourceStateUpdate {
   state?: SourceStateType;
   level?: number;
   signal?: SourceSignalType;
+  /** The input's name (1.0.0-rc2, #366); null while it has none. */
+  name?: string | null;
+  /** Commands the source takes besides start and stop, such as 'set_name'. */
+  supportedCommands?: string[];
 }
 
 export interface SendspinSourceCommand {
@@ -446,6 +464,11 @@ export interface SendspinSessionHooks {
    * `external_source` then `synchronized` player state, the pre-rc1 spelling.
    */
   onLeave?: (session: SendspinSession) => void;
+  /**
+   * The client reported a new name in its `client/state` client object (1.0.0-rc2,
+   * #364): renamed on the device, or by a server. It replaces the hello's name.
+   */
+  onClientName?: (session: SendspinSession, name: string) => void;
   onIdentified?: (session: SendspinSession, req: IncomingMessage | null) => void;
   onDisconnected?: (session: SendspinSession) => void;
   onFormatChanged?: (session: SendspinSession, format: PlayerFormat) => void;
@@ -576,6 +599,13 @@ export class SendspinSession {
   private pendingSourceStart: NonNullable<ServerCommandPayload['source']> | null = null;
   /** The source object of a `client/state` has arrived; no `start` may precede it. */
   private sourceStateReceived = false;
+  /** Client-level commands from the latest `client/state` client object (1.0.0-rc2, #364). */
+  private clientLevelCommands: string[] = [];
+  /** The multichannel group from the player's latest state object (1.0.0-rc2, #365). */
+  private multichannelGroup: MultichannelGroup | null = null;
+  /** The input name and extra commands from the source's latest state object (1.0.0-rc2, #366). */
+  private sourceName: string | null = null;
+  private sourceCommands: string[] = [];
   /** A source `start` went out and no input stream has opened on it yet. */
   private sourceStartSent = false;
   /** The host asked for the source's input (a `start`) and has not stopped it since. */
@@ -1395,6 +1425,9 @@ export class SendspinSession {
   private handleClientState(payload: ClientStateMessage['payload']): void {
     const rangeError = stateRangeError(payload as Record<string, any>, this.isRoleFamilyActive);
     if (rangeError && this.protocolError(rangeError)) return;
+    if (payload.client && typeof payload.client === 'object') {
+      this.applyClientLevelState(payload.client);
+    }
     // Before the identification below, so a consumer reacting to it already sees the channels.
     if (payload.artwork !== undefined) {
       if (!this.handleArtworkState(payload.artwork)) return;
@@ -1449,6 +1482,10 @@ export class SendspinSession {
         this.flagNoncompliance('client/state player object has no supported_commands');
       }
       this.applyPlayerFormatPreference(payload.player.format);
+      // Every player object carries the player's full state, so one without it means none.
+      this.multichannelGroup = payload.player.multichannel_group
+        ? structuredClone(payload.player.multichannel_group)
+        : null;
     }
     // After the role objects are read, so a consumer reacting to identification
     // already sees the player's timing and the commands it accepts.
@@ -1479,6 +1516,7 @@ export class SendspinSession {
       outputDelayMs: this.staticDelayMs,
       requiredLeadTimeMs: this.requiredLeadTimeMs,
       minBufferMs: this.minBufferMs,
+      multichannelGroup: this.multichannelGroup ? structuredClone(this.multichannelGroup) : null,
     };
     if (this.expectVolume && update.volume === undefined && !this.warnedMissingVolume) {
       this.warnedMissingVolume = true;
@@ -1494,12 +1532,18 @@ export class SendspinSession {
       const previousSignal = this.sourceSignal;
       this.sourceState = payload.source.state ?? null;
       this.sourceSignal = payload.source.signal ?? null;
+      this.sourceName = typeof payload.source.name === 'string' ? payload.source.name : null;
+      this.sourceCommands = Array.isArray(payload.source.supported_commands)
+        ? payload.source.supported_commands.filter((c: unknown): c is string => typeof c === 'string')
+        : [];
       this.hooks.onSourceState?.(this, {
         clientId: this.clientId,
         roles,
         state: payload.source.state,
         level: payload.source.level,
         signal: payload.source.signal,
+        name: this.sourceName,
+        supportedCommands: [...this.sourceCommands],
       });
       /*
        * rc1 drops the source `state` and leaves `signal` as the source's own say on
@@ -1516,6 +1560,22 @@ export class SendspinSession {
       this.sourceSignal = payload.source.signal ?? null;
     }
     this.flushPendingSourceStart();
+  }
+
+  /**
+   * Take the client object of a `client/state` (1.0.0-rc2, #364).
+   *
+   * It lists the client-level commands this server may send (unknown ones are
+   * ignored) and the client's current name, which replaces the hello's.
+   */
+  private applyClientLevelState(client: { supported_commands?: unknown; name?: unknown }): void {
+    this.clientLevelCommands = Array.isArray(client.supported_commands)
+      ? client.supported_commands.filter((c: unknown): c is string => c === ClientCommand.SET_NAME)
+      : [];
+    if (typeof client.name === 'string' && client.name !== this.clientName) {
+      this.clientName = client.name;
+      this.hooks.onClientName?.(this, client.name);
+    }
   }
 
   /**
@@ -2410,12 +2470,13 @@ export class SendspinSession {
       this.sendJson(message);
       return;
     }
+    const client = commandPayload.client ? this.clientCommandForPeer(commandPayload.client) : undefined;
     const player = commandPayload.player ? this.playerCommandForPeer(commandPayload.player) : undefined;
     const source = commandPayload.source ? this.sourceCommandForPeer(commandPayload.source) : undefined;
-    if (!player && !source) return;
+    if (!client && !player && !source) return;
     const message: ServerCommandMessage = {
       type: 'server/command',
-      payload: { ...(player ? { player } : {}), ...(source ? { source } : {}) },
+      payload: { ...(client ? { client } : {}), ...(player ? { player } : {}), ...(source ? { source } : {}) },
     };
     this.sendJson(message);
   }
@@ -2433,6 +2494,11 @@ export class SendspinSession {
     request: NonNullable<ServerCommandPayload['source']>,
   ): ServerCommandPayload['source'] | undefined {
     if (!this.roles.includes(Roles.SOURCE)) return undefined;
+    if (request.command === SourceCommand.SET_NAME) {
+      // rc2 (#366): only when the source's latest state lists it; empty removes the name.
+      if (!this.sourceCommands.includes(SourceCommand.SET_NAME) || typeof request.name !== 'string') return undefined;
+      return { command: SourceCommand.SET_NAME, name: truncateUtf8(request.name, 64) };
+    }
     if (request.command === SourceCommand.STOP) {
       this.pendingSourceStart = null;
       this.sourceStartSent = false;
@@ -2498,9 +2564,81 @@ export class SendspinSession {
         }
         return undefined;
       }
+      case PlayerCommand.SET_MULTICHANNEL_GROUP: {
+        // rc2 (#365): only to a player that lists it; no group in the command removes it.
+        if (!offered.has(PlayerCommand.SET_MULTICHANNEL_GROUP)) return undefined;
+        const group = request.multichannel_group;
+        if (group && multichannelGroupRangeError(group, 'multichannel_group')) return undefined;
+        return {
+          command: PlayerCommand.SET_MULTICHANNEL_GROUP,
+          ...(group ? { multichannel_group: structuredClone(group) } : {}),
+        };
+      }
       default:
         return undefined;
     }
+  }
+
+  /**
+   * The client-level command an rc2 peer may be sent, or undefined (#364): only one
+   * its latest `client/state` client object lists, the name cut to 64 bytes.
+   */
+  private clientCommandForPeer(request: ClientLevelCommandPayload): ClientLevelCommandPayload | undefined {
+    if (request.command !== ClientCommand.SET_NAME || typeof request.name !== 'string') return undefined;
+    if (!this.clientLevelCommands.includes(ClientCommand.SET_NAME)) return undefined;
+    return { command: ClientCommand.SET_NAME, name: truncateUtf8(request.name, 64) };
+  }
+
+  /**
+   * Rename the client (1.0.0-rc2, #364). Send it only when the operator renames it:
+   * the client persists the name and reports it back through `onClientName`.
+   * Returns whether it went out, which needs `set_name` in the client's state.
+   */
+  sendClientName(name: string): boolean {
+    if (!this.ready || this.legacyWire || !this.clientLevelCommands.includes(ClientCommand.SET_NAME)) return false;
+    this.sendServerCommand({ client: { command: ClientCommand.SET_NAME, name } });
+    return true;
+  }
+
+  /**
+   * Name the source's input, or remove its name with '' (1.0.0-rc2, #366). Send it only
+   * when the operator renames the input. Returns whether it went out.
+   */
+  sendSourceName(name: string): boolean {
+    if (!this.ready || this.legacyWire || !this.roles.includes(Roles.SOURCE)) return false;
+    if (!this.sourceCommands.includes(SourceCommand.SET_NAME)) return false;
+    this.sendServerCommand({ source: { command: SourceCommand.SET_NAME, name } });
+    return true;
+  }
+
+  /**
+   * Store a multichannel group on the player, or remove it with null (1.0.0-rc2, #365).
+   * Send it only when the operator changes the group, also to a member that missed
+   * the change while it was away. Returns whether it went out.
+   */
+  sendMultichannelGroup(group: MultichannelGroup | null): boolean {
+    if (!this.ready || this.legacyWire || !this.playerStateReceived) return false;
+    if (!this.getPlayerSupportedCommands().includes(PlayerCommand.SET_MULTICHANNEL_GROUP)) return false;
+    if (group && multichannelGroupRangeError(group, 'multichannel_group')) return false;
+    this.sendServerCommand({
+      player: { command: PlayerCommand.SET_MULTICHANNEL_GROUP, ...(group ? { multichannel_group: group } : {}) },
+    });
+    return true;
+  }
+
+  /** Client-level commands the client takes on this connection (1.0.0-rc2, #364). */
+  getClientCommands(): string[] {
+    return [...this.clientLevelCommands];
+  }
+
+  /** The multichannel group the player reports, or null (1.0.0-rc2, #365). */
+  getMultichannelGroup(): MultichannelGroup | null {
+    return this.multichannelGroup ? structuredClone(this.multichannelGroup) : null;
+  }
+
+  /** The source input's name and the commands it takes besides start and stop (1.0.0-rc2, #366). */
+  getSourceInput(): { name: string | null; supportedCommands: string[] } {
+    return { name: this.sourceName, supportedCommands: [...this.sourceCommands] };
   }
 
   /**
