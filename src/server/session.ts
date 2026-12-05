@@ -71,6 +71,7 @@ import {
 } from '../types.js';
 import { serverNowUs } from './clock.js';
 import { sendspinGroupId } from './group-id.js';
+import { commandRangeError, helloRangeError, sourceFormatRangeError, stateRangeError } from './ranges.js';
 import { PlayerBufferTracker } from './buffer-tracker.js';
 import { unnameableMediaCommands } from './peer-compat.js';
 import {
@@ -531,6 +532,8 @@ export class SendspinSession {
   private pendingSourceStart: NonNullable<ServerCommandPayload['source']> | null = null;
   /** The source object of a `client/state` has arrived; no `start` may precede it. */
   private sourceStateReceived = false;
+  /** A source `start` went out and no input stream has opened on it yet. */
+  private sourceStartSent = false;
   private readonly serverId: string;
 
   private hooks: SendspinSessionHooks = {};
@@ -794,8 +797,10 @@ export class SendspinSession {
     if (!Array.isArray(formats)) {
       return [];
     }
+    // rc2 (#373): an entry whose codec the server does not recognize is ignored.
     return formats
-      .filter((fmt: unknown): fmt is SupportedAudioFormat => Boolean(fmt))
+      .filter((fmt: unknown): fmt is SupportedAudioFormat =>
+        Boolean(fmt) && this.normalizeCodec((fmt as SupportedAudioFormat).codec) !== undefined)
       .map((fmt: SupportedAudioFormat) => ({ ...fmt }));
   }
 
@@ -1188,6 +1193,10 @@ export class SendspinSession {
       || (payload && typeof payload === 'object' && 'trust_level' in payload)
       || Array.isArray(playerSupport?.supported_commands);
     this.legacyArtwork = Boolean(artworkSupport && typeof artworkSupport === 'object');
+    if (!this.legacyWire) {
+      const rangeError = helloRangeError(payload);
+      if (rangeError && this.protocolError(rangeError)) return;
+    }
     if (this.transport) {
       this.transport.legacyFragmentFraming = this.legacyWire;
       this.transport.onLegacyFragment = () =>
@@ -1251,6 +1260,11 @@ export class SendspinSession {
       this.flagNoncompliance('legacy hello activated source without source@v1_support');
     }
     this.playerSupport = playerSupport || {};
+    if (!this.legacyWire && this.roles.includes(Roles.PLAYER) && !this.getPlayerSupportedFormats().length) {
+      // rc2 (#373): a server that can produce none of the formats SHOULD NOT activate player@v1.
+      this.flagNoncompliance('player@v1_support lists no format with a codec we know: did not activate the player');
+      this.roles = this.roles.filter((role) => role !== Roles.PLAYER);
+    }
     this.sourceSupport = this.roles.includes(Roles.SOURCE)
       ? (this.normalizeSourceSupport(sourceSupport) ?? {})
       : this.normalizeSourceSupport(sourceSupport);
@@ -1326,6 +1340,8 @@ export class SendspinSession {
   }
 
   private handleClientState(payload: ClientStateMessage['payload']): void {
+    const rangeError = stateRangeError(payload as Record<string, any>, this.isRoleFamilyActive);
+    if (rangeError && this.protocolError(rangeError)) return;
     // Before the identification below, so a consumer reacting to it already sees the channels.
     if (payload.artwork !== undefined) {
       if (!this.handleArtworkState(payload.artwork)) return;
@@ -1466,6 +1482,11 @@ export class SendspinSession {
     }
     const fmt = raw as Partial<SupportedAudioFormat>;
     const codec = this.normalizeCodec(fmt.codec);
+    if (!codec) {
+      // rc2 (#373): a `format` whose codec the server does not recognize counts as absent.
+      this.playerPreferredFormat = null;
+      return;
+    }
     const preferred: PlayerFormat | null =
       codec
       && typeof fmt.sample_rate === 'number' && fmt.sample_rate > 0
@@ -1690,6 +1711,8 @@ export class SendspinSession {
     };
     source?: { command: SourceClientCommand };
   }): void {
+    const rangeError = commandRangeError(payload as Record<string, any>, this.isRoleFamilyActive);
+    if (rangeError && this.protocolError(rangeError)) return;
     const roles = [...this.roles];
     const controller = payload.controller;
     if (controller) {
@@ -1794,6 +1817,18 @@ export class SendspinSession {
   private handleClientStreamStart(payload: { source?: ClientStreamStartSource }): void {
     if (!this.roles.includes(Roles.SOURCE)) return;
     const source = payload?.source;
+    /*
+     * The server alone starts a source (roles/source/v1.md): a `client-stream/start`
+     * that opens an input stream with no `start` of ours behind it is a protocol
+     * error, which rc2 (#352) closes on. One that restates the format of a stream
+     * already open is how a source changes format, and is fine.
+     */
+    if (!this.sourceStreamFormat && !this.sourceStartSent
+      && this.protocolError('client-stream/start opened an input stream without a server start')) {
+      return;
+    }
+    const rangeError = source ? sourceFormatRangeError(source as unknown as Record<string, any>) : null;
+    if (rangeError && this.protocolError(rangeError)) return;
     const codec = this.normalizeCodec(source?.codec);
     if (
       !source
@@ -1812,6 +1847,7 @@ export class SendspinSession {
       ...(typeof source.codec_header === 'string' ? { codecHeader: source.codec_header } : {}),
     };
     this.sourceStreamFormat = format;
+    this.sourceStartSent = false;
     this.hooks.onSourceStreamStart?.(this, format);
   }
 
@@ -2300,10 +2336,14 @@ export class SendspinSession {
     request: NonNullable<ServerCommandPayload['source']>,
   ): ServerCommandPayload['source'] | undefined {
     if (!this.roles.includes(Roles.SOURCE)) return undefined;
-    if (request.command === SourceCommand.STOP) this.pendingSourceStart = null;
+    if (request.command === SourceCommand.STOP) {
+      this.pendingSourceStart = null;
+      this.sourceStartSent = false;
+    }
     if (request.command !== SourceCommand.START) return request;
     if (this.sourceStartAllowed()) {
       this.raisePlayback();
+      this.sourceStartSent = true;
       return request;
     }
     this.pendingSourceStart = { ...request };
@@ -2320,6 +2360,7 @@ export class SendspinSession {
     const source = this.pendingSourceStart;
     this.pendingSourceStart = null;
     this.raisePlayback();
+    this.sourceStartSent = true;
     this.sendJson({ type: 'server/command', payload: { source } });
   }
 
@@ -3221,6 +3262,22 @@ export class SendspinSession {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     this.ws.send(text);
   }
+
+  /**
+   * A protocol error from the client: rc1 and later have the receiver close the
+   * connection (messaging.md). A legacy peer keeps the leniency it was built
+   * against, so it is only flagged. Returns true when the connection is closing.
+   */
+  private protocolError(reason: string): boolean {
+    this.flagNoncompliance(reason);
+    if (this.legacyWire) return false;
+    this.closeWith(1002, truncateUtf8(reason, 120));
+    return true;
+  }
+
+  /** Whether a role of this family (`player`, `source`, ...) is active on the connection. */
+  private readonly isRoleFamilyActive = (family: string): boolean =>
+    this.roles.some((role) => String(role).split('@')[0] === family);
 
   private closeWith(code: number, reason: string): void {
     try {
