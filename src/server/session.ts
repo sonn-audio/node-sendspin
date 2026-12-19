@@ -116,6 +116,15 @@ export interface SendspinSecurity {
    * dials only the devices its user picked (sonn) amounts to.
    */
   isApprovedUnpaired?: (clientId: string) => boolean;
+  /**
+   * The id the host knows this client by, when that is not its key.
+   *
+   * Under encryption a client's `client_id` is its static public key. A host that
+   * hands out ids of its own, and has rooms and inputs pointing at them, names the
+   * key here; the session is then known by that id everywhere outside the wire,
+   * {@link isApprovedUnpaired} included. Nothing returned keeps the key as the id.
+   */
+  resolveClientId?: (authenticatedId: string) => string | null | undefined;
 }
 
 /**
@@ -735,6 +744,25 @@ export class SendspinSession {
   }
 
   /**
+   * The static public key this client authenticated with, or null on the
+   * unencrypted path. {@link getClientId} is the same unless the host named the
+   * key something else (`resolveClientId`).
+   */
+  getAuthenticatedClientId(): string | null {
+    return this.authenticatedClientId;
+  }
+
+  /** Close the connection; the client is expected to come back. */
+  close(code = 1012, reason = 'closed by the server'): void {
+    this.closeWith(code, reason);
+  }
+
+  private localIdFor(authenticatedId: string): string {
+    const alias = this.security?.resolveClientId?.(authenticatedId);
+    return typeof alias === 'string' && alias.trim() ? alias.trim() : authenticatedId;
+  }
+
+  /**
    * The player's timing declarations, or undefined for each the client has not reported.
    *
    * Read this at stream start: `staticDelayMs` must be added to the send-ahead, and the two lead
@@ -1141,7 +1169,7 @@ export class SendspinSession {
     this.authenticatedClientId = result.clientId;
     this.pskCategory = result.psk.category;
     this.credentialMismatch = result.credentialMismatch === true;
-    this.clientId = result.clientId;
+    this.clientId = this.localIdFor(result.clientId);
     /*
      * Encryption reverses the hello order: the server greets first, unprompted.
      *
@@ -1241,7 +1269,7 @@ export class SendspinSession {
         this.closeWith(1008, 'client_id does not match the authenticated identity');
         return;
       }
-      this.clientId = this.authenticatedClientId;
+      this.clientId = this.authenticatedClientId ? this.localIdFor(this.authenticatedClientId) : null;
     } else {
       if (!rawClientId) {
         this.closeWith(1008, 'missing client_id');

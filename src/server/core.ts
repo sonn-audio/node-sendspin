@@ -56,6 +56,8 @@ export class SendspinCore {
   private readonly recentGoodbyeByClientId = new Map<string, { reason: GoodbyeReason; at: number }>();
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
   private security: SendspinSecurity | null = null;
+  // authenticated client_id (public key) -> the id the host knows that client by.
+  private readonly aliasByAuthenticatedId = new Map<string, string>();
   private serverInfo: SendspinServerInfo = { serverId: 'server', name: 'Sendspin Server' };
 
   /**
@@ -87,8 +89,43 @@ export class SendspinCore {
       identity,
       pskProvider: pskProvider ?? (() => SENTINEL_RESOLVED),
       ...(options.isApprovedUnpaired ? { isApprovedUnpaired: options.isApprovedUnpaired } : {}),
+      resolveClientId: (authenticatedId) => this.aliasByAuthenticatedId.get(authenticatedId),
     };
     this.serverInfo = { ...this.serverInfo, serverId: identity.peerId };
+  }
+
+  /**
+   * Know an encrypted client by an id of the host's own instead of by its key.
+   *
+   * Under encryption a client's `client_id` is its static public key, which the
+   * client makes and the host cannot choose. A host that hands out ids itself,
+   * and has rooms and inputs pointing at them, names the key here: from then on a
+   * client that authenticates with `authenticatedId` is `alias` in every call and
+   * hook of this server. `null` removes the name again.
+   *
+   * A session already connected under the other id is closed, so the client
+   * comes back under the right one; hooks are attached by id at the hello and
+   * are not moved. Unencrypted clients are not affected: they have no key.
+   */
+  setClientAlias(authenticatedId: string, alias: string | null): void {
+    const key = authenticatedId.trim();
+    const name = alias?.trim() || null;
+    if (!key || (this.aliasByAuthenticatedId.get(key) ?? null) === name) return;
+    if (name) {
+      this.aliasByAuthenticatedId.set(key, name);
+    } else {
+      this.aliasByAuthenticatedId.delete(key);
+    }
+    for (const session of this.sessionsBySocket.values()) {
+      if (session.getAuthenticatedClientId() === key && session.getClientId() !== (name ?? key)) {
+        session.close(1012, 'client id changed');
+      }
+    }
+  }
+
+  /** The id the host named this key, if it did. See {@link setClientAlias}. */
+  getClientAlias(authenticatedId: string): string | null {
+    return this.aliasByAuthenticatedId.get(authenticatedId.trim()) ?? null;
   }
 
   /** Whether the encrypted path is available. */
